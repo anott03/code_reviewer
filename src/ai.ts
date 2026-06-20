@@ -14,11 +14,13 @@ interface ReviewFileArgs {
 }
 
 export async function reviewFile(args: ReviewFileArgs): Promise<FileReviewResult> {
-  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
-  const token = process.env.CLOUDFLARE_API_TOKEN;
+  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+  const token = process.env.CLOUDFLARE_API_TOKEN?.trim();
   if (!accountId || !token) {
     throw new Error('CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN must be set');
   }
+
+  core.debug(`Using Cloudflare account ID: ${accountId}`);
 
   const messages = [
     { role: 'system', content: buildSystemMessage(args.styleGuide) },
@@ -43,7 +45,12 @@ export async function reviewFile(args: ReviewFileArgs): Promise<FileReviewResult
 
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(`AI Gateway request failed: ${res.status} ${text}`);
+    let message = `AI Gateway request failed: ${res.status} ${text}`;
+    if (res.status === 401) {
+      message +=
+        ' Hint: verify CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are correct, and that the token is a Cloudflare API Token (not the Global API Key) with the AI Gateway permission.';
+    }
+    throw new Error(message);
   }
 
   const data = (await res.json()) as any;

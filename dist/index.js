@@ -397,7 +397,7 @@ var require_tunnel = __commonJS({
         connectOptions.headers = connectOptions.headers || {};
         connectOptions.headers["Proxy-Authorization"] = "Basic " + new Buffer(connectOptions.proxyAuth).toString("base64");
       }
-      debug("making CONNECT request");
+      debug2("making CONNECT request");
       var connectReq = self.request(connectOptions);
       connectReq.useChunkedEncodingByDefault = false;
       connectReq.once("response", onResponse);
@@ -417,7 +417,7 @@ var require_tunnel = __commonJS({
         connectReq.removeAllListeners();
         socket.removeAllListeners();
         if (res.statusCode !== 200) {
-          debug(
+          debug2(
             "tunneling socket could not be established, statusCode=%d",
             res.statusCode
           );
@@ -429,7 +429,7 @@ var require_tunnel = __commonJS({
           return;
         }
         if (head.length > 0) {
-          debug("got illegal response body from proxy");
+          debug2("got illegal response body from proxy");
           socket.destroy();
           var error = new Error("got illegal response body from proxy");
           error.code = "ECONNRESET";
@@ -437,13 +437,13 @@ var require_tunnel = __commonJS({
           self.removeSocket(placeholder);
           return;
         }
-        debug("tunneling connection has established");
+        debug2("tunneling connection has established");
         self.sockets[self.sockets.indexOf(placeholder)] = socket;
         return cb(socket);
       }
       function onError(cause) {
         connectReq.removeAllListeners();
-        debug(
+        debug2(
           "tunneling socket could not be established, cause=%s\n",
           cause.message,
           cause.stack
@@ -505,9 +505,9 @@ var require_tunnel = __commonJS({
       }
       return target;
     }
-    var debug;
+    var debug2;
     if (process.env.NODE_DEBUG && /\btunnel\b/.test(process.env.NODE_DEBUG)) {
-      debug = function() {
+      debug2 = function() {
         var args = Array.prototype.slice.call(arguments);
         if (typeof args[0] === "string") {
           args[0] = "TUNNEL: " + args[0];
@@ -517,10 +517,10 @@ var require_tunnel = __commonJS({
         console.error.apply(console, args);
       };
     } else {
-      debug = function() {
+      debug2 = function() {
       };
     }
-    exports2.debug = debug;
+    exports2.debug = debug2;
   }
 });
 
@@ -19731,10 +19731,10 @@ Support boolean input list: \`true | True | TRUE | false | False | FALSE\``);
       return process.env["RUNNER_DEBUG"] === "1";
     }
     exports2.isDebug = isDebug;
-    function debug(message) {
+    function debug2(message) {
       (0, command_1.issueCommand)("debug", {}, message);
     }
-    exports2.debug = debug;
+    exports2.debug = debug2;
     function error(message, properties = {}) {
       (0, command_1.issueCommand)("error", (0, utils_1.toCommandProperties)(properties), message instanceof Error ? message.toString() : message);
     }
@@ -21451,7 +21451,7 @@ var require_log = __commonJS({
   "node_modules/yaml/dist/log.js"(exports2) {
     "use strict";
     var node_process = require("process");
-    function debug(logLevel, ...messages) {
+    function debug2(logLevel, ...messages) {
       if (logLevel === "debug")
         console.log(...messages);
     }
@@ -21463,7 +21463,7 @@ var require_log = __commonJS({
           console.warn(warning3);
       }
     }
-    exports2.debug = debug;
+    exports2.debug = debug2;
     exports2.warn = warn;
   }
 });
@@ -27140,7 +27140,7 @@ var require_dist = __commonJS({
 });
 
 // src/index.ts
-var core3 = __toESM(require_core());
+var core4 = __toESM(require_core());
 var fs2 = __toESM(require("fs"));
 
 // node_modules/balanced-match/dist/esm/index.js
@@ -29052,6 +29052,35 @@ function isBinary(text) {
   }
   return false;
 }
+function parsePatchRightLines(patch) {
+  const lines = /* @__PURE__ */ new Set();
+  const hunkHeaderRegex = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+  let rightLine = 0;
+  let inHunk = false;
+  for (const rawLine of patch.split("\n")) {
+    const headerMatch = rawLine.match(hunkHeaderRegex);
+    if (headerMatch) {
+      rightLine = parseInt(headerMatch[1], 10);
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk) {
+      continue;
+    }
+    if (rawLine.startsWith("\\")) {
+      continue;
+    }
+    if (rawLine.startsWith("+")) {
+      lines.add(rightLine);
+      rightLine++;
+    } else if (rawLine.startsWith("-")) {
+    } else {
+      lines.add(rightLine);
+      rightLine++;
+    }
+  }
+  return lines;
+}
 async function createReview(params) {
   const url = `${API_BASE}/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}/reviews`;
   const payload = {
@@ -29076,12 +29105,14 @@ async function createReview(params) {
 }
 
 // src/ai.ts
+var core3 = __toESM(require_core());
 async function reviewFile(args) {
-  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
-  const token = process.env.CLOUDFLARE_API_TOKEN;
+  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+  const token = process.env.CLOUDFLARE_API_TOKEN?.trim();
   if (!accountId || !token) {
     throw new Error("CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN must be set");
   }
+  core3.debug(`Using Cloudflare account ID: ${accountId}`);
   const messages = [
     { role: "system", content: buildSystemMessage(args.styleGuide) },
     { role: "user", content: buildUserPrompt(args.filename, args.content) }
@@ -29103,7 +29134,11 @@ async function reviewFile(args) {
   });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(`AI Gateway request failed: ${res.status} ${text}`);
+    let message = `AI Gateway request failed: ${res.status} ${text}`;
+    if (res.status === 401) {
+      message += " Hint: verify CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are correct, and that the token is a Cloudflare API Token (not the Global API Key) with the AI Gateway permission.";
+    }
+    throw new Error(message);
   }
   const data = await res.json();
   const raw = data.choices?.[0]?.message?.content ?? "";
@@ -29165,10 +29200,10 @@ function extractJson(raw) {
 // src/index.ts
 async function run() {
   try {
-    const configPath = core3.getInput("config") || ".ai-reviewer.yml";
+    const configPath = core4.getInput("config") || ".ai-reviewer.yml";
     const config = loadConfig(configPath);
-    core3.setSecret(process.env.CLOUDFLARE_API_TOKEN ?? "");
-    core3.setSecret(core3.getInput("github-token") || process.env.GITHUB_TOKEN || "");
+    core4.setSecret(process.env.CLOUDFLARE_API_TOKEN ?? "");
+    core4.setSecret(core4.getInput("github-token") || process.env.GITHUB_TOKEN || "");
     const eventPath = process.env.GITHUB_EVENT_PATH;
     if (!eventPath) {
       throw new Error("GITHUB_EVENT_PATH is not set");
@@ -29185,26 +29220,26 @@ async function run() {
     }
     const prNumber = pr.number;
     const headSha = pr.head.sha;
-    core3.info(`Reviewing PR #${prNumber} at commit ${headSha}`);
+    core4.info(`Reviewing PR #${prNumber} at commit ${headSha}`);
     const styleGuide = await fetchStyleGuide(config.style_guide_url);
     const changedFiles = await getChangedFiles({ owner, repo, prNumber });
-    core3.info(`Found ${changedFiles.length} changed file(s)`);
+    core4.info(`Found ${changedFiles.length} changed file(s)`);
     const fileSummaries = [];
     const comments = [];
     for (const file of changedFiles) {
       if (file.status === "removed") {
-        core3.info(`Skipping removed file: ${file.filename}`);
+        core4.info(`Skipping removed file: ${file.filename}`);
         continue;
       }
       if (shouldIgnore(file.filename, config.ignore)) {
-        core3.info(`Skipping ignored file: ${file.filename}`);
+        core4.info(`Skipping ignored file: ${file.filename}`);
         continue;
       }
       const content = await fetchFileContent(owner, repo, file.filename, headSha);
       if (content === null) {
         continue;
       }
-      core3.info(`Reviewing ${file.filename} (${content.length} chars)`);
+      core4.info(`Reviewing ${file.filename} (${content.length} chars)`);
       try {
         const result = await reviewFile({
           filename: file.filename,
@@ -29214,11 +29249,17 @@ async function run() {
           gatewayId: config.gateway_id
         });
         const lineCount = content.split("\n").length;
-        const validComments = result.comments.filter((comment) => comment.line >= 1 && comment.line <= lineCount);
+        const rightLines = file.patch ? parsePatchRightLines(file.patch) : /* @__PURE__ */ new Set();
+        const validComments = result.comments.filter(
+          (comment) => comment.line >= 1 && comment.line <= lineCount && rightLines.has(comment.line)
+        );
         if (validComments.length < result.comments.length) {
-          core3.warning(
-            `Dropped ${result.comments.length - validComments.length} comment(s) with invalid line numbers in ${file.filename}`
+          core4.warning(
+            `Dropped ${result.comments.length - validComments.length} comment(s) with unresolvable line numbers in ${file.filename}`
           );
+        }
+        if (rightLines.size === 0) {
+          core4.info(`No patch available for ${file.filename}; inline comments will not be posted`);
         }
         if (result.summary || validComments.length > 0) {
           const summary = result.summary || (validComments.length > 0 ? "See inline comments." : "No issues.");
@@ -29235,22 +29276,22 @@ ${summary}`);
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        core3.warning(`Review failed for ${file.filename}: ${message}`);
+        core4.warning(`Review failed for ${file.filename}: ${message}`);
       }
     }
     const reviewBody = buildReviewBody(fileSummaries);
-    core3.info(`Submitting review with ${comments.length} inline comment(s)`);
+    core4.info(`Submitting review with ${comments.length} inline comment(s)`);
     await createReview({ owner, repo, prNumber, commitId: headSha, body: reviewBody, comments });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    core3.setFailed(message);
+    core4.setFailed(message);
   }
 }
 function shouldIgnore(filename, patterns) {
   return patterns.some((pattern) => minimatch(filename, pattern));
 }
 async function fetchStyleGuide(url) {
-  core3.info(`Fetching style guide from ${url}`);
+  core4.info(`Fetching style guide from ${url}`);
   const res = await fetch(url);
   if (!res.ok) {
     throw new Error(`Failed to fetch style guide: ${res.status} ${await res.text()}`);

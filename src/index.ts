@@ -2,7 +2,7 @@ import * as core from '@actions/core';
 import * as fs from 'fs';
 import { minimatch } from 'minimatch';
 import { loadConfig } from './config';
-import { getChangedFiles, fetchFileContent, createReview, ReviewComment } from './github';
+import { getChangedFiles, fetchFileContent, createReview, ReviewComment, parsePatchRightLines } from './github';
 import { reviewFile } from './ai';
 
 async function run(): Promise<void> {
@@ -69,11 +69,19 @@ async function run(): Promise<void> {
         });
 
         const lineCount = content.split('\n').length;
-        const validComments = result.comments.filter((comment) => comment.line >= 1 && comment.line <= lineCount);
+        const rightLines = file.patch ? parsePatchRightLines(file.patch) : new Set<number>();
+        const validComments = result.comments.filter(
+          (comment) => comment.line >= 1 && comment.line <= lineCount && rightLines.has(comment.line)
+        );
+
         if (validComments.length < result.comments.length) {
           core.warning(
-            `Dropped ${result.comments.length - validComments.length} comment(s) with invalid line numbers in ${file.filename}`
+            `Dropped ${result.comments.length - validComments.length} comment(s) with unresolvable line numbers in ${file.filename}`
           );
+        }
+
+        if (rightLines.size === 0) {
+          core.info(`No patch available for ${file.filename}; inline comments will not be posted`);
         }
 
         if (result.summary || validComments.length > 0) {

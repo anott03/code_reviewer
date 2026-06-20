@@ -4,6 +4,7 @@ export interface ChangedFile {
   filename: string;
   status: string;
   previous_filename?: string;
+  patch?: string;
 }
 
 export interface ReviewComment {
@@ -112,6 +113,44 @@ function isBinary(text: string): boolean {
     }
   }
   return false;
+}
+
+export function parsePatchRightLines(patch: string): Set<number> {
+  const lines = new Set<number>();
+  const hunkHeaderRegex = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+  let rightLine = 0;
+  let inHunk = false;
+
+  for (const rawLine of patch.split('\n')) {
+    const headerMatch = rawLine.match(hunkHeaderRegex);
+    if (headerMatch) {
+      rightLine = parseInt(headerMatch[1], 10);
+      inHunk = true;
+      continue;
+    }
+
+    if (!inHunk) {
+      continue;
+    }
+
+    if (rawLine.startsWith('\\')) {
+      // "\ No newline at end of file" marker — no line number change
+      continue;
+    }
+
+    if (rawLine.startsWith('+')) {
+      lines.add(rightLine);
+      rightLine++;
+    } else if (rawLine.startsWith('-')) {
+      // Removed line — advances left side only
+    } else {
+      // Context line (or empty diff line) — present on both sides
+      lines.add(rightLine);
+      rightLine++;
+    }
+  }
+
+  return lines;
 }
 
 export async function createReview(params: {

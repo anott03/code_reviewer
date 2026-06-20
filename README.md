@@ -38,8 +38,14 @@ ignore:
 
 In the target repository, add two secrets:
 
-- `CLOUDFLARE_ACCOUNT_ID`
-- `CLOUDFLARE_API_TOKEN` (must have **AI Gateway** permission)
+- `CLOUDFLARE_ACCOUNT_ID` — from the Cloudflare dashboard right-hand sidebar
+- `CLOUDFLARE_API_TOKEN` — create at **Cloudflare dashboard → My Profile → API Tokens → Create Token**
+
+When creating the token, use the **Custom token** template and grant:
+
+- **Account** > **AI Gateway** > **Read/Write**
+
+Do not use the **Global API Key**; the action expects a bearer-style **API Token**.
 
 ### 3. Add a workflow
 
