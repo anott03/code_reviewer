@@ -1,4 +1,6 @@
 import * as core from '@actions/core';
+import { Effect } from 'effect';
+import { tryPromise } from './runtime';
 
 export interface ChangedFile {
   filename: string;
@@ -32,77 +34,83 @@ function authHeaders(): Record<string, string> {
   return headers;
 }
 
-export async function getChangedFiles(params: { owner: string; repo: string; prNumber: number }): Promise<ChangedFile[]> {
-  const files: ChangedFile[] = [];
-  const perPage = 100;
-  const token = getToken();
+export function getChangedFiles(params: { owner: string; repo: string; prNumber: number }): Effect.Effect<ChangedFile[], Error> {
+  return Effect.gen(function* () {
+    const files: ChangedFile[] = [];
+    const perPage = 100;
+    const token = getToken();
 
-  core.info(`Fetching changed files for ${params.owner}/${params.repo} PR #${params.prNumber}`);
+    core.info(`Fetching changed files for ${params.owner}/${params.repo} PR #${params.prNumber}`);
 
-  for (let page = 1; ; page++) {
-    const url = `${API_BASE}/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}/files?per_page=${perPage}&page=${page}`;
-    const res = await fetch(url, { headers: authHeaders() });
-    if (!res.ok) {
-      let details = await res.text();
-      if (res.status === 404) {
-        details += token
-          ? ' Hint: ensure the workflow has `permissions: pull-requests: write` (or `pull-requests: read`).'
-          : ' Hint: no GitHub token was found. Pass `github-token: ${{ secrets.GITHUB_TOKEN }}` or set the GITHUB_TOKEN env variable.';
+    for (let page = 1; ; page++) {
+      const url = `${API_BASE}/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}/files?per_page=${perPage}&page=${page}`;
+      const res = yield* tryPromise(() => fetch(url, { headers: authHeaders() }));
+      if (!res.ok) {
+        let details = yield* tryPromise(() => res.text());
+        if (res.status === 404) {
+          details += token
+            ? ' Hint: ensure the workflow has `permissions: pull-requests: write` (or `pull-requests: read`).'
+            : ' Hint: no GitHub token was found. Pass `github-token: ${{ secrets.GITHUB_TOKEN }}` or set the GITHUB_TOKEN env variable.';
+        }
+        return yield* Effect.fail(new Error(`GitHub API error (${res.status}) fetching changed files: ${details}`));
       }
-      throw new Error(`GitHub API error (${res.status}) fetching changed files: ${details}`);
+
+      const pageFiles = (yield* tryPromise(() => res.json())) as ChangedFile[];
+      files.push(...pageFiles);
+
+      if (pageFiles.length < perPage) {
+        break;
+      }
     }
 
-    const pageFiles = (await res.json()) as ChangedFile[];
-    files.push(...pageFiles);
-
-    if (pageFiles.length < perPage) {
-      break;
-    }
-  }
-
-  return files;
+    return files;
+  });
 }
 
-export async function fetchFileContent(
+export function fetchFileContent(
   owner: string,
   repo: string,
   path: string,
   ref: string
-): Promise<string | null> {
-  const url = `${API_BASE}/repos/${owner}/${repo}/contents/${encodeURIComponent(path)}?ref=${encodeURIComponent(ref)}`;
-  const res = await fetch(url, { headers: authHeaders() });
-  if (!res.ok) {
-    core.warning(`Unable to fetch metadata for ${path}: ${res.status}`);
-    return null;
-  }
+): Effect.Effect<string | null, Error> {
+  return Effect.gen(function* () {
+    const url = `${API_BASE}/repos/${owner}/${repo}/contents/${encodeURIComponent(path)}?ref=${encodeURIComponent(ref)}`;
+    const res = yield* tryPromise(() => fetch(url, { headers: authHeaders() }));
+    if (!res.ok) {
+      core.warning(`Unable to fetch metadata for ${path}: ${res.status}`);
+      return null;
+    }
 
-  const meta = (await res.json()) as any;
-  if (meta.type !== 'file' || !meta.download_url) {
-    return null;
-  }
+    const meta = (yield* tryPromise(() => res.json())) as any;
+    if (meta.type !== 'file' || !meta.download_url) {
+      return null;
+    }
 
-  const size = typeof meta.size === 'number' ? meta.size : 0;
-  if (size > MAX_FILE_BYTES) {
-    core.info(`Skipping ${path}: file size ${size} bytes exceeds limit`);
-    return null;
-  }
+    const size = typeof meta.size === 'number' ? meta.size : 0;
+    if (size > MAX_FILE_BYTES) {
+      core.info(`Skipping ${path}: file size ${size} bytes exceeds limit`);
+      return null;
+    }
 
-  const token = getToken();
-  const contentRes = await fetch(meta.download_url, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    const token = getToken();
+    const contentRes = yield* tryPromise(() =>
+      fetch(meta.download_url, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      })
+    );
+    if (!contentRes.ok) {
+      core.warning(`Unable to download ${path}: ${contentRes.status}`);
+      return null;
+    }
+
+    const text = yield* tryPromise(() => contentRes.text());
+    if (isBinary(text)) {
+      core.info(`Skipping ${path}: detected as binary`);
+      return null;
+    }
+
+    return text;
   });
-  if (!contentRes.ok) {
-    core.warning(`Unable to download ${path}: ${contentRes.status}`);
-    return null;
-  }
-
-  const text = await contentRes.text();
-  if (isBinary(text)) {
-    core.info(`Skipping ${path}: detected as binary`);
-    return null;
-  }
-
-  return text;
 }
 
 function isBinary(text: string): boolean {
@@ -153,7 +161,7 @@ export function parsePatchRightLines(patch: string): Set<number> {
   return lines;
 }
 
-export async function createReview(params: {
+export function createReview(params: {
   owner: string;
   repo: string;
   prNumber: number;
@@ -161,50 +169,59 @@ export async function createReview(params: {
   event: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES';
   body: string;
   comments: ReviewComment[];
-}): Promise<void> {
-  const url = `${API_BASE}/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}/reviews`;
-  const payload: any = {
-    commit_id: params.commitId,
-    event: params.event,
-    body: params.body,
-  };
+}): Effect.Effect<void, Error> {
+  return Effect.gen(function* () {
+    const url = `${API_BASE}/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}/reviews`;
+    const payload: any = {
+      commit_id: params.commitId,
+      event: params.event,
+      body: params.body,
+    };
 
-  // Inline comments are only meaningful for non-approval reviews. GitHub rejects
-  // comments on APPROVE reviews, so omit them when approving.
-  if (params.event !== 'APPROVE') {
-    payload.comments = params.comments.map((comment) => ({
-      path: comment.path,
-      line: comment.line,
-      side: 'RIGHT',
-      body: comment.body,
-    }));
-  }
+    // Inline comments are only meaningful for non-approval reviews. GitHub rejects
+    // comments on APPROVE reviews, so omit them when approving.
+    if (params.event !== 'APPROVE') {
+      payload.comments = params.comments.map((comment) => ({
+        path: comment.path,
+        line: comment.line,
+        side: 'RIGHT',
+        body: comment.body,
+      }));
+    }
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    const res = yield* tryPromise(() =>
+      fetch(url, {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+    );
+
+    if (!res.ok) {
+      const text = yield* tryPromise(() => res.text());
+      return yield* Effect.fail(new Error(`Failed to create PR review: ${res.status} ${text}`));
+    }
   });
-
-  if (!res.ok) {
-    throw new Error(`Failed to create PR review: ${res.status} ${await res.text()}`);
-  }
 }
 
-export async function createIssueComment(params: {
+export function createIssueComment(params: {
   owner: string;
   repo: string;
   prNumber: number;
   body: string;
-}): Promise<void> {
-  const url = `${API_BASE}/repos/${params.owner}/${params.repo}/issues/${params.prNumber}/comments`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-    body: JSON.stringify({ body: params.body }),
-  });
+}): Effect.Effect<void, Error> {
+  return Effect.gen(function* () {
+    const url = `${API_BASE}/repos/${params.owner}/${params.repo}/issues/${params.prNumber}/comments`;
+    const res = yield* tryPromise(() =>
+      fetch(url, {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ body: params.body }),
+      })
+    );
 
-  if (!res.ok) {
-    core.warning(`Failed to post failure comment: ${res.status} ${await res.text()}`);
-  }
+    if (!res.ok) {
+      core.warning(`Failed to post failure comment: ${res.status} ${yield* tryPromise(() => res.text())}`);
+    }
+  });
 }

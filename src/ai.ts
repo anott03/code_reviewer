@@ -1,4 +1,6 @@
 import * as core from '@actions/core';
+import { Effect } from 'effect';
+import { tryPromise, trySync } from './runtime';
 
 export interface FileReviewResult {
   summary: string;
@@ -14,49 +16,53 @@ interface ReviewFileArgs {
   prContext?: string;
 }
 
-export async function reviewFile(args: ReviewFileArgs): Promise<FileReviewResult> {
-  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
-  const token = process.env.CLOUDFLARE_API_TOKEN?.trim();
-  if (!accountId || !token) {
-    throw new Error('CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN must be set');
-  }
-
-  core.debug(`Using Cloudflare account ID: ${accountId}`);
-
-  const messages = [
-    { role: 'system', content: buildSystemMessage(args.styleGuide) },
-    { role: 'user', content: buildUserPrompt(args.filename, args.content, args.prContext) },
-  ];
-
-  const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'cf-aig-gateway-id': args.gatewayId,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: args.model,
-      messages,
-      max_tokens: 8192,
-      temperature: 0.2,
-    }),
-  });
-
-  if (!res.ok) {
-    const text = await res.text();
-    let message = `AI Gateway request failed: ${res.status} ${text}`;
-    if (res.status === 401) {
-      message +=
-        ' Hint: verify CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are correct, and that the token is a Cloudflare API Token (not the Global API Key) with the AI Gateway permission.';
+export function reviewFile(args: ReviewFileArgs): Effect.Effect<FileReviewResult, Error> {
+  return Effect.gen(function* () {
+    const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+    const token = process.env.CLOUDFLARE_API_TOKEN?.trim();
+    if (!accountId || !token) {
+      return yield* Effect.fail(new Error('CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN must be set'));
     }
-    throw new Error(message);
-  }
 
-  const data = (await res.json()) as any;
-  const raw = data.choices?.[0]?.message?.content ?? '';
-  return parseResponse(raw);
+    core.debug(`Using Cloudflare account ID: ${accountId}`);
+
+    const messages = [
+      { role: 'system', content: buildSystemMessage(args.styleGuide) },
+      { role: 'user', content: buildUserPrompt(args.filename, args.content, args.prContext) },
+    ];
+
+    const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`;
+    const res = yield* tryPromise(() =>
+      fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'cf-aig-gateway-id': args.gatewayId,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: args.model,
+          messages,
+          max_tokens: 8192,
+          temperature: 0.2,
+        }),
+      })
+    );
+
+    if (!res.ok) {
+      const text = yield* tryPromise(() => res.text());
+      let message = `AI Gateway request failed: ${res.status} ${text}`;
+      if (res.status === 401) {
+        message +=
+          ' Hint: verify CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are correct, and that the token is a Cloudflare API Token (not the Global API Key) with the AI Gateway permission.';
+      }
+      return yield* Effect.fail(new Error(message));
+    }
+
+    const data = (yield* tryPromise(() => res.json())) as any;
+    const raw = data.choices?.[0]?.message?.content ?? '';
+    return yield* trySync(() => parseResponse(raw));
+  });
 }
 
 function buildSystemMessage(styleGuide: string): string {
