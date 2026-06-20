@@ -2,16 +2,29 @@ import * as core from '@actions/core';
 import * as fs from 'fs';
 import { minimatch } from 'minimatch';
 import { loadConfig } from './config';
-import { getChangedFiles, fetchFileContent, createReview, ReviewComment, parsePatchRightLines } from './github';
+import {
+  getChangedFiles,
+  fetchFileContent,
+  createReview,
+  createIssueComment,
+  ReviewComment,
+  parsePatchRightLines,
+} from './github';
 import { reviewFile } from './ai';
 
 async function run(): Promise<void> {
+  let owner = '';
+  let repo = '';
+  let prNumber = 0;
+
   try {
     const configPath = core.getInput('config') || '.ai-reviewer.yml';
     const config = loadConfig(configPath);
 
-    core.setSecret(process.env.CLOUDFLARE_API_TOKEN ?? '');
-    core.setSecret(core.getInput('github-token') || process.env.GITHUB_TOKEN || '');
+    const cfToken = process.env.CLOUDFLARE_API_TOKEN?.trim() ?? '';
+    const githubToken = core.getInput('github-token') || process.env.GITHUB_TOKEN || '';
+    core.setSecret(cfToken);
+    core.setSecret(githubToken);
 
     const eventPath = process.env.GITHUB_EVENT_PATH;
     if (!eventPath) {
@@ -25,12 +38,12 @@ async function run(): Promise<void> {
     }
 
     const repoFull = process.env.GITHUB_REPOSITORY ?? event.repository?.full_name ?? '';
-    const [owner, repo] = repoFull.split('/');
+    [owner, repo] = repoFull.split('/');
     if (!owner || !repo) {
       throw new Error('Unable to determine repository owner/name');
     }
 
-    const prNumber = pr.number as number;
+    prNumber = pr.number as number;
     const headSha = pr.head.sha as string;
 
     core.info(`Reviewing PR #${prNumber} at commit ${headSha}`);
@@ -41,6 +54,7 @@ async function run(): Promise<void> {
 
     const fileSummaries: string[] = [];
     const comments: ReviewComment[] = [];
+    const failures: string[] = [];
 
     for (const file of changedFiles) {
       if (file.status === 'removed') {
@@ -99,15 +113,40 @@ async function run(): Promise<void> {
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         core.warning(`Review failed for ${file.filename}: ${message}`);
+        failures.push(`${file.filename}: ${message}`);
       }
     }
 
-    const reviewBody = buildReviewBody(fileSummaries);
-    core.info(`Submitting review with ${comments.length} inline comment(s)`);
-    await createReview({ owner, repo, prNumber, commitId: headSha, body: reviewBody, comments });
+    if (failures.length > 0) {
+      throw new Error(`AI review failed for one or more files:\n${failures.join('\n')}`);
+    }
+
+    const hasFindings = comments.length > 0 || fileSummaries.length > 0;
+    const reviewEvent: 'APPROVE' | 'REQUEST_CHANGES' = hasFindings ? 'REQUEST_CHANGES' : 'APPROVE';
+    const reviewBody = buildReviewBody(fileSummaries, hasFindings);
+
+    core.info(`Submitting ${reviewEvent} review with ${comments.length} inline comment(s)`);
+    await createReview({
+      owner,
+      repo,
+      prNumber,
+      commitId: headSha,
+      event: reviewEvent,
+      body: reviewBody,
+      comments,
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     core.setFailed(message);
+
+    if (owner && repo && prNumber) {
+      await createIssueComment({
+        owner,
+        repo,
+        prNumber,
+        body: `🤖 AI review failed\n\n${message}`,
+      });
+    }
   }
 }
 
@@ -124,11 +163,11 @@ async function fetchStyleGuide(url: string): Promise<string> {
   return res.text();
 }
 
-function buildReviewBody(fileSummaries: string[]): string {
-  if (fileSummaries.length === 0) {
+function buildReviewBody(fileSummaries: string[], hasFindings: boolean): string {
+  if (!hasFindings) {
     return '🤖 AI reviewer found no issues in the changed files.';
   }
-  return ['## 🤖 AI Code Review Findings', '', fileSummaries.join('\n\n')].join('\n');
+  return ['## 🤖 AI Code Review Findings', '', ...fileSummaries].join('\n').trim();
 }
 
 run();

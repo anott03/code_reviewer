@@ -81,13 +81,13 @@ jobs:
 
 ## How the review is posted
 
-The action calls `POST /repos/{owner}/{repo}/pulls/{pr_number}/reviews` with:
+The action submits one PR review using `POST /repos/{owner}/{repo}/pulls/{pr_number}/reviews`:
 
-- `event: COMMENT`
-- A markdown summary body
-- Inline comments using `path`, `line`, and `side: RIGHT`
+- If **findings exist** (inline comments or per-file summaries), the review uses `event: REQUEST_CHANGES`.
+- If **no findings exist**, the review uses `event: APPROVE`.
+- Inline comments use `path`, `line`, and `side: RIGHT`.
 
-If no issues are found, the review body says so and no inline comments are attached.
+If the action fails for any reason (Cloudflare auth error, model timeout, JSON parsing failure, etc.), it **does not approve** the PR. It posts a failure comment on the PR and fails the workflow.
 
 ## Development
 

@@ -158,21 +158,27 @@ export async function createReview(params: {
   repo: string;
   prNumber: number;
   commitId: string;
+  event: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES';
   body: string;
   comments: ReviewComment[];
 }): Promise<void> {
   const url = `${API_BASE}/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}/reviews`;
-  const payload = {
+  const payload: any = {
     commit_id: params.commitId,
-    event: 'COMMENT',
+    event: params.event,
     body: params.body,
-    comments: params.comments.map((comment) => ({
+  };
+
+  // Inline comments are only meaningful for non-approval reviews. GitHub rejects
+  // comments on APPROVE reviews, so omit them when approving.
+  if (params.event !== 'APPROVE') {
+    payload.comments = params.comments.map((comment) => ({
       path: comment.path,
       line: comment.line,
       side: 'RIGHT',
       body: comment.body,
-    })),
-  };
+    }));
+  }
 
   const res = await fetch(url, {
     method: 'POST',
@@ -182,5 +188,23 @@ export async function createReview(params: {
 
   if (!res.ok) {
     throw new Error(`Failed to create PR review: ${res.status} ${await res.text()}`);
+  }
+}
+
+export async function createIssueComment(params: {
+  owner: string;
+  repo: string;
+  prNumber: number;
+  body: string;
+}): Promise<void> {
+  const url = `${API_BASE}/repos/${params.owner}/${params.repo}/issues/${params.prNumber}/comments`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ body: params.body }),
+  });
+
+  if (!res.ok) {
+    core.warning(`Failed to post failure comment: ${res.status} ${await res.text()}`);
   }
 }

@@ -29085,15 +29085,17 @@ async function createReview(params) {
   const url = `${API_BASE}/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}/reviews`;
   const payload = {
     commit_id: params.commitId,
-    event: "COMMENT",
-    body: params.body,
-    comments: params.comments.map((comment) => ({
+    event: params.event,
+    body: params.body
+  };
+  if (params.event !== "APPROVE") {
+    payload.comments = params.comments.map((comment) => ({
       path: comment.path,
       line: comment.line,
       side: "RIGHT",
       body: comment.body
-    }))
-  };
+    }));
+  }
   const res = await fetch(url, {
     method: "POST",
     headers: { ...authHeaders(), "Content-Type": "application/json" },
@@ -29101,6 +29103,17 @@ async function createReview(params) {
   });
   if (!res.ok) {
     throw new Error(`Failed to create PR review: ${res.status} ${await res.text()}`);
+  }
+}
+async function createIssueComment(params) {
+  const url = `${API_BASE}/repos/${params.owner}/${params.repo}/issues/${params.prNumber}/comments`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { ...authHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify({ body: params.body })
+  });
+  if (!res.ok) {
+    core2.warning(`Failed to post failure comment: ${res.status} ${await res.text()}`);
   }
 }
 
@@ -29199,11 +29212,16 @@ function extractJson(raw) {
 
 // src/index.ts
 async function run() {
+  let owner = "";
+  let repo = "";
+  let prNumber = 0;
   try {
     const configPath = core4.getInput("config") || ".ai-reviewer.yml";
     const config = loadConfig(configPath);
-    core4.setSecret(process.env.CLOUDFLARE_API_TOKEN ?? "");
-    core4.setSecret(core4.getInput("github-token") || process.env.GITHUB_TOKEN || "");
+    const cfToken = process.env.CLOUDFLARE_API_TOKEN?.trim() ?? "";
+    const githubToken = core4.getInput("github-token") || process.env.GITHUB_TOKEN || "";
+    core4.setSecret(cfToken);
+    core4.setSecret(githubToken);
     const eventPath = process.env.GITHUB_EVENT_PATH;
     if (!eventPath) {
       throw new Error("GITHUB_EVENT_PATH is not set");
@@ -29214,11 +29232,11 @@ async function run() {
       throw new Error("This action must be triggered by a pull_request event");
     }
     const repoFull = process.env.GITHUB_REPOSITORY ?? event.repository?.full_name ?? "";
-    const [owner, repo] = repoFull.split("/");
+    [owner, repo] = repoFull.split("/");
     if (!owner || !repo) {
       throw new Error("Unable to determine repository owner/name");
     }
-    const prNumber = pr.number;
+    prNumber = pr.number;
     const headSha = pr.head.sha;
     core4.info(`Reviewing PR #${prNumber} at commit ${headSha}`);
     const styleGuide = await fetchStyleGuide(config.style_guide_url);
@@ -29226,6 +29244,7 @@ async function run() {
     core4.info(`Found ${changedFiles.length} changed file(s)`);
     const fileSummaries = [];
     const comments = [];
+    const failures = [];
     for (const file of changedFiles) {
       if (file.status === "removed") {
         core4.info(`Skipping removed file: ${file.filename}`);
@@ -29277,14 +29296,39 @@ ${summary}`);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         core4.warning(`Review failed for ${file.filename}: ${message}`);
+        failures.push(`${file.filename}: ${message}`);
       }
     }
-    const reviewBody = buildReviewBody(fileSummaries);
-    core4.info(`Submitting review with ${comments.length} inline comment(s)`);
-    await createReview({ owner, repo, prNumber, commitId: headSha, body: reviewBody, comments });
+    if (failures.length > 0) {
+      throw new Error(`AI review failed for one or more files:
+${failures.join("\n")}`);
+    }
+    const hasFindings = comments.length > 0 || fileSummaries.length > 0;
+    const reviewEvent = hasFindings ? "REQUEST_CHANGES" : "APPROVE";
+    const reviewBody = buildReviewBody(fileSummaries, hasFindings);
+    core4.info(`Submitting ${reviewEvent} review with ${comments.length} inline comment(s)`);
+    await createReview({
+      owner,
+      repo,
+      prNumber,
+      commitId: headSha,
+      event: reviewEvent,
+      body: reviewBody,
+      comments
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     core4.setFailed(message);
+    if (owner && repo && prNumber) {
+      await createIssueComment({
+        owner,
+        repo,
+        prNumber,
+        body: `\u{1F916} AI review failed
+
+${message}`
+      });
+    }
   }
 }
 function shouldIgnore(filename, patterns) {
@@ -29298,11 +29342,11 @@ async function fetchStyleGuide(url) {
   }
   return res.text();
 }
-function buildReviewBody(fileSummaries) {
-  if (fileSummaries.length === 0) {
+function buildReviewBody(fileSummaries, hasFindings) {
+  if (!hasFindings) {
     return "\u{1F916} AI reviewer found no issues in the changed files.";
   }
-  return ["## \u{1F916} AI Code Review Findings", "", fileSummaries.join("\n\n")].join("\n");
+  return ["## \u{1F916} AI Code Review Findings", "", ...fileSummaries].join("\n").trim();
 }
 run();
 /*! Bundled license information:
