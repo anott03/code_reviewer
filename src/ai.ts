@@ -11,6 +11,7 @@ interface ReviewFileArgs {
   styleGuide: string;
   model: string;
   gatewayId: string;
+  prContext?: string;
 }
 
 export async function reviewFile(args: ReviewFileArgs): Promise<FileReviewResult> {
@@ -24,7 +25,7 @@ export async function reviewFile(args: ReviewFileArgs): Promise<FileReviewResult
 
   const messages = [
     { role: 'system', content: buildSystemMessage(args.styleGuide) },
-    { role: 'user', content: buildUserPrompt(args.filename, args.content) },
+    { role: 'user', content: buildUserPrompt(args.filename, args.content, args.prContext) },
   ];
 
   const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`;
@@ -65,11 +66,15 @@ Style guide:
 ${styleGuide}`;
 }
 
-function buildUserPrompt(filename: string, content: string): string {
+function buildUserPrompt(filename: string, content: string, prContext?: string): string {
   const numbered = content
     .split('\n')
     .map((line, index) => `${index + 1}: ${line}`)
     .join('\n');
+
+  const contextBlock = prContext
+    ? `Consider the following PR context while reviewing:\n${prContext}\n`
+    : '';
 
   return `Review the file "${filename}" below against the style guide. Return only valid JSON with this exact structure (do not wrap it in markdown code fences):
 
@@ -84,8 +89,9 @@ Rules:
 - Only comment on lines that exist in the current file using the line numbers shown on the left.
 - Provide actionable feedback; avoid generic praise.
 - Keep comments concise and grounded in the style guide.
+- Take the PR context into account so feedback is relevant to the change being attempted.
 
-File:
+${contextBlock}File:
 ${numbered}`;
 }
 

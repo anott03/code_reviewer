@@ -29128,7 +29128,7 @@ async function reviewFile(args) {
   core3.debug(`Using Cloudflare account ID: ${accountId}`);
   const messages = [
     { role: "system", content: buildSystemMessage(args.styleGuide) },
-    { role: "user", content: buildUserPrompt(args.filename, args.content) }
+    { role: "user", content: buildUserPrompt(args.filename, args.content, args.prContext) }
   ];
   const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`;
   const res = await fetch(url, {
@@ -29163,8 +29163,11 @@ function buildSystemMessage(styleGuide) {
 Style guide:
 ${styleGuide}`;
 }
-function buildUserPrompt(filename, content) {
+function buildUserPrompt(filename, content, prContext) {
   const numbered = content.split("\n").map((line, index) => `${index + 1}: ${line}`).join("\n");
+  const contextBlock = prContext ? `Consider the following PR context while reviewing:
+${prContext}
+` : "";
   return `Review the file "${filename}" below against the style guide. Return only valid JSON with this exact structure (do not wrap it in markdown code fences):
 
 {
@@ -29178,8 +29181,9 @@ Rules:
 - Only comment on lines that exist in the current file using the line numbers shown on the left.
 - Provide actionable feedback; avoid generic praise.
 - Keep comments concise and grounded in the style guide.
+- Take the PR context into account so feedback is relevant to the change being attempted.
 
-File:
+${contextBlock}File:
 ${numbered}`;
 }
 function parseResponse(raw) {
@@ -29238,6 +29242,7 @@ async function run() {
     }
     prNumber = pr.number;
     const headSha = pr.head.sha;
+    const prContext = buildPRContext(pr.title, pr.body);
     core4.info(`Reviewing PR #${prNumber} at commit ${headSha}`);
     const styleGuide = await fetchStyleGuide(config.style_guide_url);
     const changedFiles = await getChangedFiles({ owner, repo, prNumber });
@@ -29265,7 +29270,8 @@ async function run() {
           content,
           styleGuide,
           model: config.model,
-          gatewayId: config.gateway_id
+          gatewayId: config.gateway_id,
+          prContext
         });
         const lineCount = content.split("\n").length;
         const rightLines = file.patch ? parsePatchRightLines(file.patch) : /* @__PURE__ */ new Set();
@@ -29347,6 +29353,13 @@ function buildReviewBody(fileSummaries, hasFindings) {
     return "\u{1F916} AI reviewer found no issues in the changed files.";
   }
   return ["## \u{1F916} AI Code Review Findings", "", ...fileSummaries].join("\n").trim();
+}
+function buildPRContext(title, body) {
+  const parts = [];
+  if (title) parts.push(`PR title: ${title}`);
+  if (body) parts.push(`PR description:
+${body}`);
+  return parts.join("\n\n");
 }
 run();
 /*! Bundled license information:

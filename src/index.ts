@@ -45,6 +45,7 @@ async function run(): Promise<void> {
 
     prNumber = pr.number as number;
     const headSha = pr.head.sha as string;
+    const prContext = buildPRContext(pr.title, pr.body);
 
     core.info(`Reviewing PR #${prNumber} at commit ${headSha}`);
 
@@ -80,6 +81,7 @@ async function run(): Promise<void> {
           styleGuide,
           model: config.model,
           gatewayId: config.gateway_id,
+          prContext,
         });
 
         const lineCount = content.split('\n').length;
@@ -168,6 +170,13 @@ function buildReviewBody(fileSummaries: string[], hasFindings: boolean): string 
     return '🤖 AI reviewer found no issues in the changed files.';
   }
   return ['## 🤖 AI Code Review Findings', '', ...fileSummaries].join('\n').trim();
+}
+
+function buildPRContext(title: string | undefined, body: string | undefined): string {
+  const parts: string[] = [];
+  if (title) parts.push(`PR title: ${title}`);
+  if (body) parts.push(`PR description:\n${body}`);
+  return parts.join('\n\n');
 }
 
 run();
