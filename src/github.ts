@@ -12,17 +12,21 @@ export interface ReviewComment {
   body: string;
 }
 
-const TOKEN = process.env.GITHUB_TOKEN ?? '';
 const API_BASE = process.env.GITHUB_API_URL || 'https://api.github.com';
 export const MAX_FILE_BYTES = 100_000;
 
+function getToken(): string {
+  return core.getInput('github-token') || process.env.GITHUB_TOKEN || '';
+}
+
 function authHeaders(): Record<string, string> {
+  const token = getToken();
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
   };
-  if (TOKEN) {
-    headers.Authorization = `Bearer ${TOKEN}`;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
   return headers;
 }
@@ -30,12 +34,21 @@ function authHeaders(): Record<string, string> {
 export async function getChangedFiles(params: { owner: string; repo: string; prNumber: number }): Promise<ChangedFile[]> {
   const files: ChangedFile[] = [];
   const perPage = 100;
+  const token = getToken();
+
+  core.info(`Fetching changed files for ${params.owner}/${params.repo} PR #${params.prNumber}`);
 
   for (let page = 1; ; page++) {
     const url = `${API_BASE}/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}/files?per_page=${perPage}&page=${page}`;
     const res = await fetch(url, { headers: authHeaders() });
     if (!res.ok) {
-      throw new Error(`GitHub API error (${res.status}) fetching changed files: ${await res.text()}`);
+      let details = await res.text();
+      if (res.status === 404) {
+        details += token
+          ? ' Hint: ensure the workflow has `permissions: pull-requests: write` (or `pull-requests: read`).'
+          : ' Hint: no GitHub token was found. Pass `github-token: ${{ secrets.GITHUB_TOKEN }}` or set the GITHUB_TOKEN env variable.';
+      }
+      throw new Error(`GitHub API error (${res.status}) fetching changed files: ${details}`);
     }
 
     const pageFiles = (await res.json()) as ChangedFile[];
@@ -73,8 +86,9 @@ export async function fetchFileContent(
     return null;
   }
 
+  const token = getToken();
   const contentRes = await fetch(meta.download_url, {
-    headers: TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {},
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
   if (!contentRes.ok) {
     core.warning(`Unable to download ${path}: ${contentRes.status}`);

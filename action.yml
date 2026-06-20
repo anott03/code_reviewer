@@ -6,6 +6,10 @@ inputs:
     description: 'Path to the AI reviewer configuration file'
     required: false
     default: '.ai-reviewer.yml'
+  github-token:
+    description: 'GitHub token for reading PR files and posting reviews'
+    required: false
+    default: ${{ github.token }}
 runs:
   using: 'node20'
   main: 'dist/index.js'

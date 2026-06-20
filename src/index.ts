@@ -11,6 +11,7 @@ async function run(): Promise<void> {
     const config = loadConfig(configPath);
 
     core.setSecret(process.env.CLOUDFLARE_API_TOKEN ?? '');
+    core.setSecret(core.getInput('github-token') || process.env.GITHUB_TOKEN || '');
 
     const eventPath = process.env.GITHUB_EVENT_PATH;
     if (!eventPath) {
@@ -23,10 +24,10 @@ async function run(): Promise<void> {
       throw new Error('This action must be triggered by a pull_request event');
     }
 
-    const repoFull = process.env.GITHUB_REPOSITORY ?? '';
+    const repoFull = process.env.GITHUB_REPOSITORY ?? event.repository?.full_name ?? '';
     const [owner, repo] = repoFull.split('/');
     if (!owner || !repo) {
-      throw new Error('GITHUB_REPOSITORY is not set');
+      throw new Error('Unable to determine repository owner/name');
     }
 
     const prNumber = pr.number as number;

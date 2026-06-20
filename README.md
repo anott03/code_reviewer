@@ -32,6 +32,7 @@ ignore:
 | `model` | no | Model name (default: `@cf/moonshotai/kimi-k2.6`) |
 | `gateway_id` | no | Cloudflare AI Gateway ID (default: `default`) |
 | `ignore` | no | Array of glob patterns for files to skip |
+| `github-token` | no | GitHub token (default: `${{ github.token }}`) |
 
 ### 2. Add Cloudflare secrets
 
@@ -51,18 +52,20 @@ on:
   pull_request:
     types: [opened, synchronize]
 
-permissions:
-  pull-requests: write
-  contents: read
-
 jobs:
   review:
     runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
       - uses: <your-org>/ai-code-reviewer@v1
+        with:
+          # github-token is optional; it defaults to ${{ github.token }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -102,6 +105,7 @@ npm run build
 
 ## Notes and limitations
 
+- The workflow must grant `pull-requests: write` (or at least `pull-requests: read`) permission, otherwise the GitHub API returns 404 when listing PR files.
 - Files larger than 100 KB are skipped.
 - Binary files are detected by checking for null bytes in the downloaded content.
 - Each changed file is reviewed in a separate AI request to stay within context windows.

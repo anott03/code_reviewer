@@ -19678,7 +19678,7 @@ var require_core = __commonJS({
       process.env["PATH"] = `${inputPath}${path2.delimiter}${process.env["PATH"]}`;
     }
     exports2.addPath = addPath;
-    function getInput2(name, options) {
+    function getInput3(name, options) {
       const val = process.env[`INPUT_${name.replace(/ /g, "_").toUpperCase()}`] || "";
       if (options && options.required && !val) {
         throw new Error(`Input required and not supplied: ${name}`);
@@ -19688,9 +19688,9 @@ var require_core = __commonJS({
       }
       return val.trim();
     }
-    exports2.getInput = getInput2;
+    exports2.getInput = getInput3;
     function getMultilineInput(name, options) {
-      const inputs = getInput2(name, options).split("\n").filter((x) => x !== "");
+      const inputs = getInput3(name, options).split("\n").filter((x) => x !== "");
       if (options && options.trimWhitespace === false) {
         return inputs;
       }
@@ -19700,7 +19700,7 @@ var require_core = __commonJS({
     function getBooleanInput(name, options) {
       const trueValue = ["true", "True", "TRUE"];
       const falseValue = ["false", "False", "FALSE"];
-      const val = getInput2(name, options);
+      const val = getInput3(name, options);
       if (trueValue.includes(val))
         return true;
       if (falseValue.includes(val))
@@ -28973,27 +28973,36 @@ function loadConfig(path2) {
 
 // src/github.ts
 var core2 = __toESM(require_core());
-var TOKEN = process.env.GITHUB_TOKEN ?? "";
 var API_BASE = process.env.GITHUB_API_URL || "https://api.github.com";
 var MAX_FILE_BYTES = 1e5;
+function getToken() {
+  return core2.getInput("github-token") || process.env.GITHUB_TOKEN || "";
+}
 function authHeaders() {
+  const token = getToken();
   const headers = {
     Accept: "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28"
   };
-  if (TOKEN) {
-    headers.Authorization = `Bearer ${TOKEN}`;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
   return headers;
 }
 async function getChangedFiles(params) {
   const files = [];
   const perPage = 100;
+  const token = getToken();
+  core2.info(`Fetching changed files for ${params.owner}/${params.repo} PR #${params.prNumber}`);
   for (let page = 1; ; page++) {
     const url = `${API_BASE}/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}/files?per_page=${perPage}&page=${page}`;
     const res = await fetch(url, { headers: authHeaders() });
     if (!res.ok) {
-      throw new Error(`GitHub API error (${res.status}) fetching changed files: ${await res.text()}`);
+      let details = await res.text();
+      if (res.status === 404) {
+        details += token ? " Hint: ensure the workflow has `permissions: pull-requests: write` (or `pull-requests: read`)." : " Hint: no GitHub token was found. Pass `github-token: ${{ secrets.GITHUB_TOKEN }}` or set the GITHUB_TOKEN env variable.";
+      }
+      throw new Error(`GitHub API error (${res.status}) fetching changed files: ${details}`);
     }
     const pageFiles = await res.json();
     files.push(...pageFiles);
@@ -29019,8 +29028,9 @@ async function fetchFileContent(owner, repo, path2, ref) {
     core2.info(`Skipping ${path2}: file size ${size} bytes exceeds limit`);
     return null;
   }
+  const token = getToken();
   const contentRes = await fetch(meta.download_url, {
-    headers: TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {}
+    headers: token ? { Authorization: `Bearer ${token}` } : {}
   });
   if (!contentRes.ok) {
     core2.warning(`Unable to download ${path2}: ${contentRes.status}`);
@@ -29158,6 +29168,7 @@ async function run() {
     const configPath = core3.getInput("config") || ".ai-reviewer.yml";
     const config = loadConfig(configPath);
     core3.setSecret(process.env.CLOUDFLARE_API_TOKEN ?? "");
+    core3.setSecret(core3.getInput("github-token") || process.env.GITHUB_TOKEN || "");
     const eventPath = process.env.GITHUB_EVENT_PATH;
     if (!eventPath) {
       throw new Error("GITHUB_EVENT_PATH is not set");
@@ -29167,10 +29178,10 @@ async function run() {
     if (!pr || typeof pr.number !== "number") {
       throw new Error("This action must be triggered by a pull_request event");
     }
-    const repoFull = process.env.GITHUB_REPOSITORY ?? "";
+    const repoFull = process.env.GITHUB_REPOSITORY ?? event.repository?.full_name ?? "";
     const [owner, repo] = repoFull.split("/");
     if (!owner || !repo) {
-      throw new Error("GITHUB_REPOSITORY is not set");
+      throw new Error("Unable to determine repository owner/name");
     }
     const prNumber = pr.number;
     const headSha = pr.head.sha;
