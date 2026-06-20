@@ -1,0 +1,114 @@
+import * as core from '@actions/core';
+
+export interface FileReviewResult {
+  summary: string;
+  comments: Array<{ line: number; body: string }>;
+}
+
+interface ReviewFileArgs {
+  filename: string;
+  content: string;
+  styleGuide: string;
+  model: string;
+  gatewayId: string;
+}
+
+export async function reviewFile(args: ReviewFileArgs): Promise<FileReviewResult> {
+  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+  const token = process.env.CLOUDFLARE_API_TOKEN;
+  if (!accountId || !token) {
+    throw new Error('CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN must be set');
+  }
+
+  const messages = [
+    { role: 'system', content: buildSystemMessage(args.styleGuide) },
+    { role: 'user', content: buildUserPrompt(args.filename, args.content) },
+  ];
+
+  const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'cf-aig-gateway-id': args.gatewayId,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: args.model,
+      messages,
+      max_tokens: 8192,
+      temperature: 0.2,
+    }),
+  });
+
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`AI Gateway request failed: ${res.status} ${text}`);
+  }
+
+  const data = (await res.json()) as any;
+  const raw = data.choices?.[0]?.message?.content ?? '';
+  return parseResponse(raw);
+}
+
+function buildSystemMessage(styleGuide: string): string {
+  return `You are a senior code reviewer. Review code against the following style guide and report real, actionable issues. Avoid trivial nitpicks that are not covered by the guide.
+
+Style guide:
+${styleGuide}`;
+}
+
+function buildUserPrompt(filename: string, content: string): string {
+  const numbered = content
+    .split('\n')
+    .map((line, index) => `${index + 1}: ${line}`)
+    .join('\n');
+
+  return `Review the file "${filename}" below against the style guide. Return only valid JSON with this exact structure (do not wrap it in markdown code fences):
+
+{
+  "summary": "Brief markdown summary of findings in this file, or an empty string if none.",
+  "comments": [
+    { "line": 12, "body": "Specific, constructive markdown comment body." }
+  ]
+}
+
+Rules:
+- Only comment on lines that exist in the current file using the line numbers shown on the left.
+- Provide actionable feedback; avoid generic praise.
+- Keep comments concise and grounded in the style guide.
+
+File:
+${numbered}`;
+}
+
+function parseResponse(raw: string): FileReviewResult {
+  const cleaned = extractJson(raw);
+  try {
+    const parsed = JSON.parse(cleaned) as Partial<FileReviewResult>;
+    return {
+      summary: typeof parsed.summary === 'string' ? parsed.summary.trim() : '',
+      comments: Array.isArray(parsed.comments)
+        ? parsed.comments
+            .filter((comment: any) => typeof comment.line === 'number' && typeof comment.body === 'string')
+            .map((comment: any) => ({
+              line: Math.max(1, Math.floor(comment.line)),
+              body: comment.body.trim(),
+            }))
+        : [],
+    };
+  } catch (err) {
+    throw new Error(
+      `Unable to parse model response as JSON: ${err instanceof Error ? err.message : String(err)}\nResponse:\n${raw}`
+    );
+  }
+}
+
+function extractJson(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/);
+  if (fenced) {
+    return fenced[1].trim();
+  }
+  return trimmed;
+}

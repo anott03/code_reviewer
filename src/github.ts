@@ -1,0 +1,133 @@
+import * as core from '@actions/core';
+
+export interface ChangedFile {
+  filename: string;
+  status: string;
+  previous_filename?: string;
+}
+
+export interface ReviewComment {
+  path: string;
+  line: number;
+  body: string;
+}
+
+const TOKEN = process.env.GITHUB_TOKEN ?? '';
+const API_BASE = process.env.GITHUB_API_URL || 'https://api.github.com';
+export const MAX_FILE_BYTES = 100_000;
+
+function authHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  if (TOKEN) {
+    headers.Authorization = `Bearer ${TOKEN}`;
+  }
+  return headers;
+}
+
+export async function getChangedFiles(params: { owner: string; repo: string; prNumber: number }): Promise<ChangedFile[]> {
+  const files: ChangedFile[] = [];
+  const perPage = 100;
+
+  for (let page = 1; ; page++) {
+    const url = `${API_BASE}/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}/files?per_page=${perPage}&page=${page}`;
+    const res = await fetch(url, { headers: authHeaders() });
+    if (!res.ok) {
+      throw new Error(`GitHub API error (${res.status}) fetching changed files: ${await res.text()}`);
+    }
+
+    const pageFiles = (await res.json()) as ChangedFile[];
+    files.push(...pageFiles);
+
+    if (pageFiles.length < perPage) {
+      break;
+    }
+  }
+
+  return files;
+}
+
+export async function fetchFileContent(
+  owner: string,
+  repo: string,
+  path: string,
+  ref: string
+): Promise<string | null> {
+  const url = `${API_BASE}/repos/${owner}/${repo}/contents/${encodeURIComponent(path)}?ref=${encodeURIComponent(ref)}`;
+  const res = await fetch(url, { headers: authHeaders() });
+  if (!res.ok) {
+    core.warning(`Unable to fetch metadata for ${path}: ${res.status}`);
+    return null;
+  }
+
+  const meta = (await res.json()) as any;
+  if (meta.type !== 'file' || !meta.download_url) {
+    return null;
+  }
+
+  const size = typeof meta.size === 'number' ? meta.size : 0;
+  if (size > MAX_FILE_BYTES) {
+    core.info(`Skipping ${path}: file size ${size} bytes exceeds limit`);
+    return null;
+  }
+
+  const contentRes = await fetch(meta.download_url, {
+    headers: TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {},
+  });
+  if (!contentRes.ok) {
+    core.warning(`Unable to download ${path}: ${contentRes.status}`);
+    return null;
+  }
+
+  const text = await contentRes.text();
+  if (isBinary(text)) {
+    core.info(`Skipping ${path}: detected as binary`);
+    return null;
+  }
+
+  return text;
+}
+
+function isBinary(text: string): boolean {
+  const sampleSize = Math.min(text.length, 8000);
+  for (let i = 0; i < sampleSize; i++) {
+    if (text.charCodeAt(i) === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function createReview(params: {
+  owner: string;
+  repo: string;
+  prNumber: number;
+  commitId: string;
+  body: string;
+  comments: ReviewComment[];
+}): Promise<void> {
+  const url = `${API_BASE}/repos/${params.owner}/${params.repo}/pulls/${params.prNumber}/reviews`;
+  const payload = {
+    commit_id: params.commitId,
+    event: 'COMMENT',
+    body: params.body,
+    comments: params.comments.map((comment) => ({
+      path: comment.path,
+      line: comment.line,
+      side: 'RIGHT',
+      body: comment.body,
+    })),
+  };
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Failed to create PR review: ${res.status} ${await res.text()}`);
+  }
+}

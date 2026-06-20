@@ -1,0 +1,14 @@
+name: 'AI Code Reviewer'
+description: 'Reviews pull requests against a configurable style guide using Cloudflare AI Gateway'
+author: 'Amitav'
+inputs:
+  config:
+    description: 'Path to the AI reviewer configuration file'
+    required: false
+    default: '.ai-reviewer.yml'
+runs:
+  using: 'node20'
+  main: 'dist/index.js'
+branding:
+  icon: 'eye'
+  color: 'orange'
