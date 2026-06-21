@@ -1,10 +1,15 @@
 import * as core from '@actions/core';
 import { Effect } from 'effect';
+import type { OpenReviewThread } from './github';
 import { tryPromise, trySync } from './runtime';
 
 export interface FileReviewResult {
   summary: string;
   comments: Array<{ line: number; body: string }>;
+}
+
+export interface ThreadResolutionResult {
+  resolved_thread_ids: string[];
 }
 
 interface ReviewFileArgs {
@@ -18,6 +23,38 @@ interface ReviewFileArgs {
 
 export function reviewFile(args: ReviewFileArgs): Effect.Effect<FileReviewResult, Error> {
   return Effect.gen(function* () {
+    const messages = [
+      { role: 'system', content: buildSystemMessage(args.styleGuide) },
+      { role: 'user', content: buildUserPrompt(args.filename, args.content, args.prContext) },
+    ];
+
+    const raw = yield* requestChatCompletion({ model: args.model, gatewayId: args.gatewayId, messages });
+    return yield* trySync(() => parseResponse(raw));
+  });
+}
+
+export function evaluateResolvedThreads(args: ReviewFileArgs & { threads: OpenReviewThread[] }): Effect.Effect<ThreadResolutionResult, Error> {
+  return Effect.gen(function* () {
+    if (args.threads.length === 0) {
+      return { resolved_thread_ids: [] };
+    }
+
+    const messages = [
+      { role: 'system', content: buildResolutionSystemMessage(args.styleGuide) },
+      { role: 'user', content: buildResolutionPrompt(args.filename, args.content, args.threads, args.prContext) },
+    ];
+
+    const raw = yield* requestChatCompletion({ model: args.model, gatewayId: args.gatewayId, messages });
+    return yield* trySync(() => parseResolutionResponse(raw));
+  });
+}
+
+function requestChatCompletion(args: {
+  model: string;
+  gatewayId: string;
+  messages: Array<{ role: string; content: string }>;
+}): Effect.Effect<string, Error> {
+  return Effect.gen(function* () {
     const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
     const token = process.env.CLOUDFLARE_API_TOKEN?.trim();
     if (!accountId || !token) {
@@ -25,11 +62,6 @@ export function reviewFile(args: ReviewFileArgs): Effect.Effect<FileReviewResult
     }
 
     core.debug(`Using Cloudflare account ID: ${accountId}`);
-
-    const messages = [
-      { role: 'system', content: buildSystemMessage(args.styleGuide) },
-      { role: 'user', content: buildUserPrompt(args.filename, args.content, args.prContext) },
-    ];
 
     const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`;
     const res = yield* tryPromise(() =>
@@ -42,7 +74,7 @@ export function reviewFile(args: ReviewFileArgs): Effect.Effect<FileReviewResult
         },
         body: JSON.stringify({
           model: args.model,
-          messages,
+          messages: args.messages,
           max_tokens: 8192,
           temperature: 0.2,
         }),
@@ -60,8 +92,7 @@ export function reviewFile(args: ReviewFileArgs): Effect.Effect<FileReviewResult
     }
 
     const data = (yield* tryPromise(() => res.json())) as any;
-    const raw = data.choices?.[0]?.message?.content ?? '';
-    return yield* trySync(() => parseResponse(raw));
+    return data.choices?.[0]?.message?.content ?? '';
   });
 }
 
@@ -105,6 +136,56 @@ ${contextBlock}File:
 ${numbered}`;
 }
 
+function buildResolutionSystemMessage(styleGuide: string): string {
+  return `You are maintaining prior AI code review threads. Decide whether each prior thread's issue has clearly been addressed in the current code. Resolve only when the specific issue is no longer present. If uncertain, leave the thread unresolved.
+
+Use the style guide as context for the original review criteria:
+${styleGuide}`;
+}
+
+function buildResolutionPrompt(
+  filename: string,
+  content: string,
+  threads: OpenReviewThread[],
+  prContext?: string
+): string {
+  const numbered = content
+    .split('\n')
+    .map((line, index) => `${index + 1}: ${line}`)
+    .join('\n');
+
+  const contextBlock = prContext
+    ? `Consider the following PR context while evaluating the threads:\n${prContext}\n`
+    : '';
+
+  const threadBlock = threads
+    .map((thread, index) => {
+      const comments = thread.comments
+        .map((comment) => `- ${comment.authorLogin || 'unknown'}: ${comment.body}`)
+        .join('\n');
+      return `Thread ${index + 1}\nID: ${thread.id}\nPath: ${thread.path}\nLine: ${thread.line ?? 'unknown'}\nComments:\n${comments}`;
+    })
+    .join('\n\n');
+
+  return `Evaluate whether these unresolved review threads for "${filename}" have been addressed by the current file. Return only valid JSON with this exact structure (do not wrap it in markdown code fences):
+
+{
+  "resolved_thread_ids": ["thread id that is clearly addressed"]
+}
+
+Rules:
+- Include a thread ID only if the exact issue raised in that thread is clearly fixed or no longer applies.
+- If a thread is still valid, partially addressed, ambiguous, or cannot be checked from this file, do not include it.
+- Do not resolve a thread merely because the code moved; resolve only when the issue is gone.
+- Use only IDs from the provided thread list.
+
+${contextBlock}Unresolved threads:
+${threadBlock}
+
+Current file:
+${numbered}`;
+}
+
 function parseResponse(raw: string): FileReviewResult {
   const cleaned = extractJson(raw);
   try {
@@ -123,6 +204,22 @@ function parseResponse(raw: string): FileReviewResult {
   } catch (err) {
     throw new Error(
       `Unable to parse model response as JSON: ${err instanceof Error ? err.message : String(err)}\nResponse:\n${raw}`
+    );
+  }
+}
+
+function parseResolutionResponse(raw: string): ThreadResolutionResult {
+  const cleaned = extractJson(raw);
+  try {
+    const parsed = JSON.parse(cleaned) as Partial<ThreadResolutionResult>;
+    return {
+      resolved_thread_ids: Array.isArray(parsed.resolved_thread_ids)
+        ? parsed.resolved_thread_ids.filter((id: unknown): id is string => typeof id === 'string' && id.length > 0)
+        : [],
+    };
+  } catch (err) {
+    throw new Error(
+      `Unable to parse model thread-resolution response as JSON: ${err instanceof Error ? err.message : String(err)}\nResponse:\n${raw}`
     );
   }
 }

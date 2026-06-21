@@ -11,6 +11,7 @@ For every changed file in a PR, the action fetches the full file content at the 
 - Inline review comments mapped to the right-hand side of the diff
 - Skips binary files, removed files, and files over 100 KB
 - One summary review body aggregating findings per file
+- Best-effort resolution of the action's own open review threads when the underlying issue appears addressed
 
 ## Setup in a target repository
 
@@ -87,6 +88,8 @@ The action submits one PR review using `POST /repos/{owner}/{repo}/pulls/{pr_num
 - If **no findings exist**, the review uses `event: APPROVE`.
 - Inline comments use `path`, `line`, and `side: RIGHT`.
 
+After a review is submitted, the action uses GitHub GraphQL to inspect unresolved review threads created by the reviewer. It asks the model whether each prior issue is clearly fixed in the current file and resolves only threads the model explicitly marks as addressed. Resolution failures are logged as warnings and do not fail the review.
+
 If the action fails for any reason (Cloudflare auth error, model timeout, JSON parsing failure, etc.), it **does not approve** the PR. It posts a failure comment on the PR and fails the workflow.
 
 ## Development
@@ -115,3 +118,4 @@ npm run build
 - Files larger than 100 KB are skipped.
 - Binary files are detected by checking for null bytes in the downloaded content.
 - Each changed file is reviewed in a separate AI request to stay within context windows.
+- Resolving previous review threads requires `pull-requests: write` permission and only applies to threads owned by this reviewer.

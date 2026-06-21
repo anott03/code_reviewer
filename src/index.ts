@@ -8,10 +8,14 @@ import {
   fetchFileContent,
   createReview,
   createIssueComment,
+  getUnresolvedReviewThreads,
+  resolveReviewThread,
+  ChangedFile,
+  OpenReviewThread,
   ReviewComment,
   parsePatchRightLines,
 } from './github';
-import { reviewFile } from './ai';
+import { evaluateResolvedThreads, reviewFile } from './ai';
 import { toError, tryPromise, trySync } from './runtime';
 
 interface FailureContext {
@@ -156,7 +160,105 @@ function runReview(failureContext: Ref.Ref<FailureContext>): Effect.Effect<void,
       body: reviewBody,
       comments,
     });
+
+    yield* resolveAddressedThreads({
+      owner,
+      repo,
+      prNumber,
+      headSha,
+      changedFiles,
+      ignorePatterns: config.ignore,
+      styleGuide,
+      model: config.model,
+      gatewayId: config.gateway_id,
+      prContext,
+    }).pipe(
+      Effect.catchAll((error) => {
+        core.warning(`Unable to resolve addressed review threads: ${error.message}`);
+        return Effect.void;
+      })
+    );
   });
+}
+
+function resolveAddressedThreads(params: {
+  owner: string;
+  repo: string;
+  prNumber: number;
+  headSha: string;
+  changedFiles: ChangedFile[];
+  ignorePatterns: string[];
+  styleGuide: string;
+  model: string;
+  gatewayId: string;
+  prContext: string;
+}): Effect.Effect<void, Error> {
+  return Effect.gen(function* () {
+    const threads = yield* getUnresolvedReviewThreads({
+      owner: params.owner,
+      repo: params.repo,
+      prNumber: params.prNumber,
+    });
+
+    if (threads.length === 0) {
+      return;
+    }
+
+    const changedByPath = new Map(params.changedFiles.map((file) => [file.filename, file]));
+    const threadsByPath = groupThreadsByPath(threads);
+    let resolvedCount = 0;
+
+    for (const [path, pathThreads] of threadsByPath) {
+      if (shouldIgnore(path, params.ignorePatterns)) {
+        core.info(`Skipping thread resolution for ignored file: ${path}`);
+        continue;
+      }
+
+      if (changedByPath.get(path)?.status === 'removed') {
+        core.info(`Skipping thread resolution for removed file: ${path}`);
+        continue;
+      }
+
+      const content = yield* fetchFileContent(params.owner, params.repo, path, params.headSha);
+      if (content === null) {
+        core.info(`Skipping thread resolution for unavailable file: ${path}`);
+        continue;
+      }
+
+      const resolution = yield* evaluateResolvedThreads({
+        filename: path,
+        content,
+        styleGuide: params.styleGuide,
+        model: params.model,
+        gatewayId: params.gatewayId,
+        prContext: params.prContext,
+        threads: pathThreads,
+      });
+
+      const knownIds = new Set(pathThreads.map((thread) => thread.id));
+      for (const threadId of resolution.resolved_thread_ids) {
+        if (!knownIds.has(threadId)) {
+          core.warning(`Ignoring model-selected unknown review thread ID: ${threadId}`);
+          continue;
+        }
+
+        yield* resolveReviewThread(threadId);
+        resolvedCount++;
+      }
+    }
+
+    core.info(`Resolved ${resolvedCount} addressed AI reviewer thread(s)`);
+  });
+}
+
+function groupThreadsByPath(threads: OpenReviewThread[]): Map<string, OpenReviewThread[]> {
+  const grouped = new Map<string, OpenReviewThread[]>();
+  for (const thread of threads) {
+    const existing = grouped.get(thread.path) ?? [];
+    existing.push(thread);
+    grouped.set(thread.path, existing);
+  }
+  return grouped;
 }
 
 function handleFailure(error: Error, failureContext: Ref.Ref<FailureContext>): Effect.Effect<void, Error> {

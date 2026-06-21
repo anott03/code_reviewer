@@ -15,8 +15,38 @@ export interface ReviewComment {
   body: string;
 }
 
+export interface ReviewThreadComment {
+  authorLogin: string;
+  body: string;
+}
+
+export interface OpenReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  comments: ReviewThreadComment[];
+}
+
 const API_BASE = process.env.GITHUB_API_URL || 'https://api.github.com';
+const GRAPHQL_URL = getGraphqlUrl();
+export const REVIEW_COMMENT_MARKER = '<!-- ai-code-reviewer -->';
 export const MAX_FILE_BYTES = 100_000;
+
+function getGraphqlUrl(): string {
+  if (process.env.GITHUB_GRAPHQL_URL) {
+    return process.env.GITHUB_GRAPHQL_URL;
+  }
+
+  if (API_BASE === 'https://api.github.com') {
+    return 'https://api.github.com/graphql';
+  }
+
+  if (API_BASE.endsWith('/api/v3')) {
+    return `${API_BASE.slice(0, -'/api/v3'.length)}/api/graphql`;
+  }
+
+  return `${API_BASE.replace(/\/$/, '')}/graphql`;
+}
 
 function getToken(): string {
   return core.getInput('github-token') || process.env.GITHUB_TOKEN || '';
@@ -32,6 +62,39 @@ function authHeaders(): Record<string, string> {
     headers.Authorization = `Bearer ${token}`;
   }
   return headers;
+}
+
+function withReviewMarker(body: string): string {
+  return body.includes(REVIEW_COMMENT_MARKER) ? body : `${body}\n\n${REVIEW_COMMENT_MARKER}`;
+}
+
+export function stripReviewMarker(body: string): string {
+  return body.replace(REVIEW_COMMENT_MARKER, '').trim();
+}
+
+function graphqlRequest<T>(query: string, variables: Record<string, unknown>): Effect.Effect<T, Error> {
+  return Effect.gen(function* () {
+    const res = yield* tryPromise(() =>
+      fetch(GRAPHQL_URL, {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query, variables }),
+      })
+    );
+
+    if (!res.ok) {
+      const text = yield* tryPromise(() => res.text());
+      return yield* Effect.fail(new Error(`GitHub GraphQL error (${res.status}): ${text}`));
+    }
+
+    const payload = (yield* tryPromise(() => res.json())) as any;
+    if (Array.isArray(payload.errors) && payload.errors.length > 0) {
+      const message = payload.errors.map((error: any) => error.message ?? String(error)).join('; ');
+      return yield* Effect.fail(new Error(`GitHub GraphQL error: ${message}`));
+    }
+
+    return payload.data as T;
+  });
 }
 
 export function getChangedFiles(params: { owner: string; repo: string; prNumber: number }): Effect.Effect<ChangedFile[], Error> {
@@ -185,7 +248,7 @@ export function createReview(params: {
         path: comment.path,
         line: comment.line,
         side: 'RIGHT',
-        body: comment.body,
+        body: withReviewMarker(comment.body),
       }));
     }
 
@@ -201,6 +264,115 @@ export function createReview(params: {
       const text = yield* tryPromise(() => res.text());
       return yield* Effect.fail(new Error(`Failed to create PR review: ${res.status} ${text}`));
     }
+  });
+}
+
+export function getUnresolvedReviewThreads(params: {
+  owner: string;
+  repo: string;
+  prNumber: number;
+}): Effect.Effect<OpenReviewThread[], Error> {
+  return Effect.gen(function* () {
+    const query = `
+      query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+        viewer { login }
+        repository(owner: $owner, name: $repo) {
+          pullRequest(number: $number) {
+            reviewThreads(first: 100, after: $cursor) {
+              nodes {
+                id
+                isResolved
+                path
+                line
+                comments(first: 20) {
+                  nodes {
+                    author { login }
+                    body
+                  }
+                }
+              }
+              pageInfo {
+                hasNextPage
+                endCursor
+              }
+            }
+          }
+        }
+      }
+    `;
+
+    const threads: OpenReviewThread[] = [];
+    let cursor: string | null = null;
+    let viewerLogin = '';
+
+    for (;;) {
+      const data: any = yield* graphqlRequest(query, {
+        owner: params.owner,
+        repo: params.repo,
+        number: params.prNumber,
+        cursor,
+      });
+
+      viewerLogin = data.viewer?.login ?? viewerLogin;
+      const reviewThreads = data.repository?.pullRequest?.reviewThreads;
+      const nodes = Array.isArray(reviewThreads?.nodes) ? reviewThreads.nodes : [];
+
+      for (const node of nodes) {
+        if (!node || node.isResolved || typeof node.id !== 'string' || typeof node.path !== 'string') {
+          continue;
+        }
+
+        const commentNodes = Array.isArray(node.comments?.nodes) ? node.comments.nodes : [];
+        const comments = commentNodes.length > 0
+          ? commentNodes
+              .filter((comment: any) => typeof comment?.body === 'string')
+              .map((comment: any) => ({
+                authorLogin: typeof comment.author?.login === 'string' ? comment.author.login : '',
+                body: stripReviewMarker(comment.body),
+              }))
+          : [];
+
+        const firstComment = comments[0];
+        const firstRawBody = typeof commentNodes[0]?.body === 'string' ? commentNodes[0].body : '';
+        const isActionThread =
+          Boolean(firstComment) &&
+          (firstRawBody.includes(REVIEW_COMMENT_MARKER) || firstComment.authorLogin === viewerLogin);
+
+        if (!isActionThread) {
+          continue;
+        }
+
+        threads.push({
+          id: node.id,
+          path: node.path,
+          line: typeof node.line === 'number' ? node.line : null,
+          comments,
+        });
+      }
+
+      if (!reviewThreads?.pageInfo?.hasNextPage) {
+        break;
+      }
+
+      cursor = reviewThreads.pageInfo.endCursor ?? null;
+    }
+
+    core.info(`Found ${threads.length} unresolved AI reviewer thread(s)`);
+    return threads;
+  });
+}
+
+export function resolveReviewThread(threadId: string): Effect.Effect<void, Error> {
+  return Effect.gen(function* () {
+    const mutation = `
+      mutation($threadId: ID!) {
+        resolveReviewThread(input: { threadId: $threadId }) {
+          thread { id isResolved }
+        }
+      }
+    `;
+
+    yield* graphqlRequest(mutation, { threadId });
   });
 }
 

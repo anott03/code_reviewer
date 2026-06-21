@@ -44134,7 +44134,21 @@ function loadConfig(path2) {
 // src/github.ts
 var core2 = __toESM(require_core());
 var API_BASE = process.env.GITHUB_API_URL || "https://api.github.com";
+var GRAPHQL_URL = getGraphqlUrl();
+var REVIEW_COMMENT_MARKER = "<!-- ai-code-reviewer -->";
 var MAX_FILE_BYTES = 1e5;
+function getGraphqlUrl() {
+  if (process.env.GITHUB_GRAPHQL_URL) {
+    return process.env.GITHUB_GRAPHQL_URL;
+  }
+  if (API_BASE === "https://api.github.com") {
+    return "https://api.github.com/graphql";
+  }
+  if (API_BASE.endsWith("/api/v3")) {
+    return `${API_BASE.slice(0, -"/api/v3".length)}/api/graphql`;
+  }
+  return `${API_BASE.replace(/\/$/, "")}/graphql`;
+}
 function getToken() {
   return core2.getInput("github-token") || process.env.GITHUB_TOKEN || "";
 }
@@ -44148,6 +44162,35 @@ function authHeaders() {
     headers.Authorization = `Bearer ${token}`;
   }
   return headers;
+}
+function withReviewMarker(body) {
+  return body.includes(REVIEW_COMMENT_MARKER) ? body : `${body}
+
+${REVIEW_COMMENT_MARKER}`;
+}
+function stripReviewMarker(body) {
+  return body.replace(REVIEW_COMMENT_MARKER, "").trim();
+}
+function graphqlRequest(query, variables) {
+  return Effect_exports.gen(function* () {
+    const res = yield* tryPromise3(
+      () => fetch(GRAPHQL_URL, {
+        method: "POST",
+        headers: { ...authHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify({ query, variables })
+      })
+    );
+    if (!res.ok) {
+      const text = yield* tryPromise3(() => res.text());
+      return yield* Effect_exports.fail(new Error(`GitHub GraphQL error (${res.status}): ${text}`));
+    }
+    const payload = yield* tryPromise3(() => res.json());
+    if (Array.isArray(payload.errors) && payload.errors.length > 0) {
+      const message = payload.errors.map((error) => error.message ?? String(error)).join("; ");
+      return yield* Effect_exports.fail(new Error(`GitHub GraphQL error: ${message}`));
+    }
+    return payload.data;
+  });
 }
 function getChangedFiles(params) {
   return Effect_exports.gen(function* () {
@@ -44260,7 +44303,7 @@ function createReview(params) {
         path: comment.path,
         line: comment.line,
         side: "RIGHT",
-        body: comment.body
+        body: withReviewMarker(comment.body)
       }));
     }
     const res = yield* tryPromise3(
@@ -44274,6 +44317,91 @@ function createReview(params) {
       const text = yield* tryPromise3(() => res.text());
       return yield* Effect_exports.fail(new Error(`Failed to create PR review: ${res.status} ${text}`));
     }
+  });
+}
+function getUnresolvedReviewThreads(params) {
+  return Effect_exports.gen(function* () {
+    const query = `
+      query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+        viewer { login }
+        repository(owner: $owner, name: $repo) {
+          pullRequest(number: $number) {
+            reviewThreads(first: 100, after: $cursor) {
+              nodes {
+                id
+                isResolved
+                path
+                line
+                comments(first: 20) {
+                  nodes {
+                    author { login }
+                    body
+                  }
+                }
+              }
+              pageInfo {
+                hasNextPage
+                endCursor
+              }
+            }
+          }
+        }
+      }
+    `;
+    const threads = [];
+    let cursor = null;
+    let viewerLogin = "";
+    for (; ; ) {
+      const data = yield* graphqlRequest(query, {
+        owner: params.owner,
+        repo: params.repo,
+        number: params.prNumber,
+        cursor
+      });
+      viewerLogin = data.viewer?.login ?? viewerLogin;
+      const reviewThreads = data.repository?.pullRequest?.reviewThreads;
+      const nodes = Array.isArray(reviewThreads?.nodes) ? reviewThreads.nodes : [];
+      for (const node of nodes) {
+        if (!node || node.isResolved || typeof node.id !== "string" || typeof node.path !== "string") {
+          continue;
+        }
+        const commentNodes = Array.isArray(node.comments?.nodes) ? node.comments.nodes : [];
+        const comments = commentNodes.length > 0 ? commentNodes.filter((comment) => typeof comment?.body === "string").map((comment) => ({
+          authorLogin: typeof comment.author?.login === "string" ? comment.author.login : "",
+          body: stripReviewMarker(comment.body)
+        })) : [];
+        const firstComment = comments[0];
+        const firstRawBody = typeof commentNodes[0]?.body === "string" ? commentNodes[0].body : "";
+        const isActionThread = Boolean(firstComment) && (firstRawBody.includes(REVIEW_COMMENT_MARKER) || firstComment.authorLogin === viewerLogin);
+        if (!isActionThread) {
+          continue;
+        }
+        threads.push({
+          id: node.id,
+          path: node.path,
+          line: typeof node.line === "number" ? node.line : null,
+          comments
+        });
+      }
+      if (!reviewThreads?.pageInfo?.hasNextPage) {
+        break;
+      }
+      cursor = reviewThreads.pageInfo.endCursor ?? null;
+    }
+    core2.info(`Found ${threads.length} unresolved AI reviewer thread(s)`);
+    return threads;
+  });
+}
+function resolveReviewThread(threadId) {
+  return Effect_exports.gen(function* () {
+    const mutation = `
+      mutation($threadId: ID!) {
+        resolveReviewThread(input: { threadId: $threadId }) {
+          thread { id isResolved }
+        }
+      }
+    `;
+    yield* graphqlRequest(mutation, { threadId });
   });
 }
 function createIssueComment(params) {
@@ -44296,16 +44424,35 @@ function createIssueComment(params) {
 var core3 = __toESM(require_core());
 function reviewFile(args2) {
   return Effect_exports.gen(function* () {
+    const messages = [
+      { role: "system", content: buildSystemMessage(args2.styleGuide) },
+      { role: "user", content: buildUserPrompt(args2.filename, args2.content, args2.prContext) }
+    ];
+    const raw = yield* requestChatCompletion({ model: args2.model, gatewayId: args2.gatewayId, messages });
+    return yield* trySync(() => parseResponse(raw));
+  });
+}
+function evaluateResolvedThreads(args2) {
+  return Effect_exports.gen(function* () {
+    if (args2.threads.length === 0) {
+      return { resolved_thread_ids: [] };
+    }
+    const messages = [
+      { role: "system", content: buildResolutionSystemMessage(args2.styleGuide) },
+      { role: "user", content: buildResolutionPrompt(args2.filename, args2.content, args2.threads, args2.prContext) }
+    ];
+    const raw = yield* requestChatCompletion({ model: args2.model, gatewayId: args2.gatewayId, messages });
+    return yield* trySync(() => parseResolutionResponse(raw));
+  });
+}
+function requestChatCompletion(args2) {
+  return Effect_exports.gen(function* () {
     const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
     const token = process.env.CLOUDFLARE_API_TOKEN?.trim();
     if (!accountId || !token) {
       return yield* Effect_exports.fail(new Error("CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN must be set"));
     }
     core3.debug(`Using Cloudflare account ID: ${accountId}`);
-    const messages = [
-      { role: "system", content: buildSystemMessage(args2.styleGuide) },
-      { role: "user", content: buildUserPrompt(args2.filename, args2.content, args2.prContext) }
-    ];
     const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`;
     const res = yield* tryPromise3(
       () => fetch(url, {
@@ -44317,7 +44464,7 @@ function reviewFile(args2) {
         },
         body: JSON.stringify({
           model: args2.model,
-          messages,
+          messages: args2.messages,
           max_tokens: 8192,
           temperature: 0.2
         })
@@ -44332,14 +44479,17 @@ function reviewFile(args2) {
       return yield* Effect_exports.fail(new Error(message));
     }
     const data = yield* tryPromise3(() => res.json());
-    const raw = data.choices?.[0]?.message?.content ?? "";
-    return yield* trySync(() => parseResponse(raw));
+    return data.choices?.[0]?.message?.content ?? "";
   });
 }
 function buildSystemMessage(styleGuide) {
-  return `You are a senior code reviewer. Review code against the following style guide and report real, actionable issues. Avoid trivial nitpicks that are not covered by the guide.
+  return `You are a code reviewer. Review code against the following style guide
+and report real, actionable issues. Avoid trivial nitpicks that are not covered
+by the guide. All feedback that you provide must come directly from the style
+guide--you should be able to point to a specific section/sentence for every
+point that you raise.
 
-Style guide:
+**Style guide:**
 ${styleGuide}`;
 }
 function buildUserPrompt(filename, content, prContext) {
@@ -44365,6 +44515,44 @@ Rules:
 ${contextBlock}File:
 ${numbered}`;
 }
+function buildResolutionSystemMessage(styleGuide) {
+  return `You are maintaining prior AI code review threads. Decide whether each prior thread's issue has clearly been addressed in the current code. Resolve only when the specific issue is no longer present. If uncertain, leave the thread unresolved.
+
+Use the style guide as context for the original review criteria:
+${styleGuide}`;
+}
+function buildResolutionPrompt(filename, content, threads, prContext) {
+  const numbered = content.split("\n").map((line, index) => `${index + 1}: ${line}`).join("\n");
+  const contextBlock = prContext ? `Consider the following PR context while evaluating the threads:
+${prContext}
+` : "";
+  const threadBlock = threads.map((thread, index) => {
+    const comments = thread.comments.map((comment) => `- ${comment.authorLogin || "unknown"}: ${comment.body}`).join("\n");
+    return `Thread ${index + 1}
+ID: ${thread.id}
+Path: ${thread.path}
+Line: ${thread.line ?? "unknown"}
+Comments:
+${comments}`;
+  }).join("\n\n");
+  return `Evaluate whether these unresolved review threads for "${filename}" have been addressed by the current file. Return only valid JSON with this exact structure (do not wrap it in markdown code fences):
+
+{
+  "resolved_thread_ids": ["thread id that is clearly addressed"]
+}
+
+Rules:
+- Include a thread ID only if the exact issue raised in that thread is clearly fixed or no longer applies.
+- If a thread is still valid, partially addressed, ambiguous, or cannot be checked from this file, do not include it.
+- Do not resolve a thread merely because the code moved; resolve only when the issue is gone.
+- Use only IDs from the provided thread list.
+
+${contextBlock}Unresolved threads:
+${threadBlock}
+
+Current file:
+${numbered}`;
+}
 function parseResponse(raw) {
   const cleaned = extractJson(raw);
   try {
@@ -44379,6 +44567,21 @@ function parseResponse(raw) {
   } catch (err) {
     throw new Error(
       `Unable to parse model response as JSON: ${err instanceof Error ? err.message : String(err)}
+Response:
+${raw}`
+    );
+  }
+}
+function parseResolutionResponse(raw) {
+  const cleaned = extractJson(raw);
+  try {
+    const parsed = JSON.parse(cleaned);
+    return {
+      resolved_thread_ids: Array.isArray(parsed.resolved_thread_ids) ? parsed.resolved_thread_ids.filter((id) => typeof id === "string" && id.length > 0) : []
+    };
+  } catch (err) {
+    throw new Error(
+      `Unable to parse model thread-resolution response as JSON: ${err instanceof Error ? err.message : String(err)}
 Response:
 ${raw}`
     );
@@ -44509,7 +44712,82 @@ ${failures2.join("\n")}`));
       body: reviewBody,
       comments
     });
+    yield* resolveAddressedThreads({
+      owner,
+      repo,
+      prNumber,
+      headSha,
+      changedFiles,
+      ignorePatterns: config.ignore,
+      styleGuide,
+      model: config.model,
+      gatewayId: config.gateway_id,
+      prContext
+    }).pipe(
+      Effect_exports.catchAll((error) => {
+        core4.warning(`Unable to resolve addressed review threads: ${error.message}`);
+        return Effect_exports.void;
+      })
+    );
   });
+}
+function resolveAddressedThreads(params) {
+  return Effect_exports.gen(function* () {
+    const threads = yield* getUnresolvedReviewThreads({
+      owner: params.owner,
+      repo: params.repo,
+      prNumber: params.prNumber
+    });
+    if (threads.length === 0) {
+      return;
+    }
+    const changedByPath = new Map(params.changedFiles.map((file) => [file.filename, file]));
+    const threadsByPath = groupThreadsByPath(threads);
+    let resolvedCount = 0;
+    for (const [path2, pathThreads] of threadsByPath) {
+      if (shouldIgnore(path2, params.ignorePatterns)) {
+        core4.info(`Skipping thread resolution for ignored file: ${path2}`);
+        continue;
+      }
+      if (changedByPath.get(path2)?.status === "removed") {
+        core4.info(`Skipping thread resolution for removed file: ${path2}`);
+        continue;
+      }
+      const content = yield* fetchFileContent(params.owner, params.repo, path2, params.headSha);
+      if (content === null) {
+        core4.info(`Skipping thread resolution for unavailable file: ${path2}`);
+        continue;
+      }
+      const resolution = yield* evaluateResolvedThreads({
+        filename: path2,
+        content,
+        styleGuide: params.styleGuide,
+        model: params.model,
+        gatewayId: params.gatewayId,
+        prContext: params.prContext,
+        threads: pathThreads
+      });
+      const knownIds = new Set(pathThreads.map((thread) => thread.id));
+      for (const threadId of resolution.resolved_thread_ids) {
+        if (!knownIds.has(threadId)) {
+          core4.warning(`Ignoring model-selected unknown review thread ID: ${threadId}`);
+          continue;
+        }
+        yield* resolveReviewThread(threadId);
+        resolvedCount++;
+      }
+    }
+    core4.info(`Resolved ${resolvedCount} addressed AI reviewer thread(s)`);
+  });
+}
+function groupThreadsByPath(threads) {
+  const grouped = /* @__PURE__ */ new Map();
+  for (const thread of threads) {
+    const existing = grouped.get(thread.path) ?? [];
+    existing.push(thread);
+    grouped.set(thread.path, existing);
+  }
+  return grouped;
 }
 function handleFailure(error, failureContext) {
   return Effect_exports.gen(function* () {
