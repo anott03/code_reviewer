@@ -66,9 +66,13 @@ export function reviewFile(args: ReviewFileArgs): Effect.Effect<FileReviewResult
 }
 
 function buildSystemMessage(styleGuide: string): string {
-  return `You are a senior code reviewer. Review code against the following style guide and report real, actionable issues. Avoid trivial nitpicks that are not covered by the guide.
+  return `You are a code reviewer. Review code against the following style guide
+and report real, actionable issues. Avoid trivial nitpicks that are not covered
+by the guide. All feedback that you provide must come directly from the style
+guide--you should be able to point to a specific section/sentence for every
+point that you raise.
 
-Style guide:
+**Style guide:**
 ${styleGuide}`;
 }
 
