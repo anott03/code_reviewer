@@ -24,6 +24,8 @@ export interface OpenReviewThread {
   id: string;
   path: string;
   line: number | null;
+  originalLine: number | null;
+  isOutdated: boolean;
   comments: ReviewThreadComment[];
 }
 
@@ -282,8 +284,10 @@ export function getUnresolvedReviewThreads(params: {
               nodes {
                 id
                 isResolved
+                isOutdated
                 path
                 line
+                originalLine
                 comments(first: 20) {
                   nodes {
                     author { login }
@@ -346,6 +350,8 @@ export function getUnresolvedReviewThreads(params: {
           id: node.id,
           path: node.path,
           line: typeof node.line === 'number' ? node.line : null,
+          originalLine: typeof node.originalLine === 'number' ? node.originalLine : null,
+          isOutdated: node.isOutdated === true,
           comments,
         });
       }
@@ -372,7 +378,11 @@ export function resolveReviewThread(threadId: string): Effect.Effect<void, Error
       }
     `;
 
-    yield* graphqlRequest(mutation, { threadId });
+    const data: any = yield* graphqlRequest(mutation, { threadId });
+    const isResolved = data.resolveReviewThread?.thread?.isResolved === true;
+    if (!isResolved) {
+      return yield* Effect.fail(new Error(`GitHub did not mark review thread as resolved: ${threadId}`));
+    }
   });
 }
 

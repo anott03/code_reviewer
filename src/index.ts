@@ -99,7 +99,7 @@ function runReview(failureContext: Ref.Ref<FailureContext>): Effect.Effect<void,
       }
 
       core.info(`Reviewing ${file.filename} (${content.length} chars)`);
-      const existingFileThreads = existingThreadsByPath.get(file.filename) ?? [];
+      const existingFileThreads = getThreadsForChangedFile(file, existingThreadsByPath);
       const review = yield* reviewFile({
         filename: file.filename,
         content,
@@ -124,15 +124,11 @@ function runReview(failureContext: Ref.Ref<FailureContext>): Effect.Effect<void,
 
       const lineCount = content.split('\n').length;
       const rightLines = file.patch ? parsePatchRightLines(file.patch) : new Set<number>();
-      const existingThreadLines = new Set(
-        existingFileThreads
-          .map((thread) => thread.line)
-          .filter((line): line is number => typeof line === 'number')
-      );
       const validComments = result.comments.filter(
         (comment) => comment.line >= 1 && comment.line <= lineCount && rightLines.has(comment.line)
       );
-      const newComments = validComments.filter((comment) => !existingThreadLines.has(comment.line));
+      const dedupedComments = dedupeReviewComments(validComments);
+      const newComments = dedupedComments.filter((comment) => !isCoveredByExistingThread(comment, existingFileThreads));
 
       if (validComments.length < result.comments.length) {
         core.warning(
@@ -140,8 +136,12 @@ function runReview(failureContext: Ref.Ref<FailureContext>): Effect.Effect<void,
         );
       }
 
-      if (newComments.length < validComments.length) {
-        core.info(`Dropped ${validComments.length - newComments.length} duplicate comment(s) already covered by open thread(s) in ${file.filename}`);
+      if (dedupedComments.length < validComments.length) {
+        core.info(`Dropped ${validComments.length - dedupedComments.length} duplicate comment(s) produced during this run in ${file.filename}`);
+      }
+
+      if (newComments.length < dedupedComments.length) {
+        core.info(`Dropped ${dedupedComments.length - newComments.length} comment(s) already covered by open thread(s) in ${file.filename}`);
       }
 
       if (rightLines.size === 0) {
@@ -222,7 +222,7 @@ function resolveAddressedThreads(params: {
       return;
     }
 
-    const changedByPath = new Map(params.changedFiles.map((file) => [file.filename, file]));
+    const changedByPath = buildChangedFileMap(params.changedFiles);
     const threadsByPath = groupThreadsByPath(threads);
     let resolvedCount = 0;
 
@@ -232,19 +232,27 @@ function resolveAddressedThreads(params: {
         continue;
       }
 
-      if (changedByPath.get(path)?.status === 'removed') {
-        core.info(`Skipping thread resolution for removed file: ${path}`);
+      const changedFile = changedByPath.get(path);
+      if (changedFile?.status === 'removed') {
+        core.info(`Resolving ${pathThreads.length} AI reviewer thread(s) for removed file: ${path}`);
+        for (const thread of pathThreads) {
+          const resolved = yield* resolveThreadBestEffort(thread.id);
+          if (resolved) {
+            resolvedCount++;
+          }
+        }
         continue;
       }
 
-      const content = yield* fetchFileContent(params.owner, params.repo, path, params.headSha);
+      const fetchPath = changedFile?.filename ?? path;
+      const content = yield* fetchFileContent(params.owner, params.repo, fetchPath, params.headSha);
       if (content === null) {
         core.info(`Skipping thread resolution for unavailable file: ${path}`);
         continue;
       }
 
       const resolution = yield* evaluateResolvedThreads({
-        filename: path,
+        filename: fetchPath,
         content,
         styleGuide: params.styleGuide,
         model: params.model,
@@ -260,13 +268,93 @@ function resolveAddressedThreads(params: {
           continue;
         }
 
-        yield* resolveReviewThread(threadId);
-        resolvedCount++;
+        const resolved = yield* resolveThreadBestEffort(threadId);
+        if (resolved) {
+          resolvedCount++;
+        }
       }
     }
 
     core.info(`Resolved ${resolvedCount} addressed AI reviewer thread(s)`);
   });
+}
+
+function getThreadsForChangedFile(
+  file: ChangedFile,
+  threadsByPath: Map<string, OpenReviewThread[]>
+): OpenReviewThread[] {
+  const threads = [...(threadsByPath.get(file.filename) ?? [])];
+  if (file.previous_filename && file.previous_filename !== file.filename) {
+    threads.push(...(threadsByPath.get(file.previous_filename) ?? []));
+  }
+  return threads;
+}
+
+function buildChangedFileMap(changedFiles: ChangedFile[]): Map<string, ChangedFile> {
+  const files = new Map<string, ChangedFile>();
+  for (const file of changedFiles) {
+    files.set(file.filename, file);
+    if (file.previous_filename) {
+      files.set(file.previous_filename, file);
+    }
+  }
+  return files;
+}
+
+function dedupeReviewComments(comments: Array<{ line: number; body: string }>): Array<{ line: number; body: string }> {
+  const seenLines = new Set<number>();
+  const seenBodies = new Set<string>();
+  const deduped: Array<{ line: number; body: string }> = [];
+
+  for (const comment of comments) {
+    const bodyKey = normalizeCommentBody(comment.body);
+    if (seenLines.has(comment.line) || seenBodies.has(bodyKey)) {
+      continue;
+    }
+
+    seenLines.add(comment.line);
+    seenBodies.add(bodyKey);
+    deduped.push(comment);
+  }
+
+  return deduped;
+}
+
+function isCoveredByExistingThread(comment: { line: number; body: string }, threads: OpenReviewThread[]): boolean {
+  const commentBody = normalizeCommentBody(comment.body);
+  return threads.some((thread) => {
+    const threadLines = [thread.line, thread.originalLine].filter((line): line is number => typeof line === 'number');
+    if (threadLines.includes(comment.line)) {
+      return true;
+    }
+
+    return thread.comments.some((threadComment) => {
+      const threadBody = normalizeCommentBody(threadComment.body);
+      return Boolean(threadBody) && (threadBody.includes(commentBody) || commentBody.includes(threadBody));
+    });
+  });
+}
+
+function normalizeCommentBody(body: string): string {
+  return body
+    .toLowerCase()
+    .replace(/<!--[^]*?-->/g, '')
+    .replace(/[`*_>#\[\]()]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function resolveThreadBestEffort(threadId: string): Effect.Effect<boolean, never> {
+  return resolveReviewThread(threadId).pipe(
+    Effect.map(() => {
+      core.info(`Resolved addressed AI reviewer thread: ${threadId}`);
+      return true;
+    }),
+    Effect.catchAll((error) => {
+      core.warning(`Failed to resolve review thread ${threadId}: ${error.message}`);
+      return Effect.succeed(false);
+    })
+  );
 }
 
 function groupThreadsByPath(threads: OpenReviewThread[]): Map<string, OpenReviewThread[]> {

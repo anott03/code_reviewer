@@ -44330,8 +44330,10 @@ function getUnresolvedReviewThreads(params) {
               nodes {
                 id
                 isResolved
+                isOutdated
                 path
                 line
+                originalLine
                 comments(first: 20) {
                   nodes {
                     author { login }
@@ -44380,6 +44382,8 @@ function getUnresolvedReviewThreads(params) {
           id: node.id,
           path: node.path,
           line: typeof node.line === "number" ? node.line : null,
+          originalLine: typeof node.originalLine === "number" ? node.originalLine : null,
+          isOutdated: node.isOutdated === true,
           comments
         });
       }
@@ -44401,7 +44405,11 @@ function resolveReviewThread(threadId) {
         }
       }
     `;
-    yield* graphqlRequest(mutation, { threadId });
+    const data = yield* graphqlRequest(mutation, { threadId });
+    const isResolved = data.resolveReviewThread?.thread?.isResolved === true;
+    if (!isResolved) {
+      return yield* Effect_exports.fail(new Error(`GitHub did not mark review thread as resolved: ${threadId}`));
+    }
   });
 }
 function createIssueComment(params) {
@@ -44521,7 +44529,7 @@ ${contextBlock}${existingThreadsBlock}File:
 ${numbered}`;
 }
 function buildResolutionSystemMessage(styleGuide) {
-  return `You are maintaining prior AI code review threads. Decide whether each prior thread's issue has clearly been addressed in the current code. Resolve only when the specific issue is no longer present. If uncertain, leave the thread unresolved.
+  return `You are maintaining prior AI code review threads. Decide whether each prior thread's issue is still present in the current code. Resolve a thread when the current file no longer clearly contains the exact issue raised by that thread. Leave a thread unresolved only when you can point to current code that still demonstrates the same issue.
 
 Use the style guide as context for the original review criteria:
 ${styleGuide}`;
@@ -44539,8 +44547,10 @@ ${prContext}
 }
 
 Rules:
-- Include a thread ID only if the exact issue raised in that thread is clearly fixed or no longer applies.
-- If a thread is still valid, partially addressed, ambiguous, or cannot be checked from this file, do not include it.
+- Include a thread ID if the exact issue raised in that thread is fixed, obsolete, or no longer visible anywhere in the current file.
+- If a thread is outdated, line numbers may no longer point at current code; search the whole file for the issue before deciding.
+- Do not keep a thread open merely because you cannot see the old code. Keep it open only if the same issue is still present in current code.
+- If a thread is still valid, partially addressed, or cannot be checked from this file, do not include it.
 - Do not resolve a thread merely because the code moved; resolve only when the issue is gone.
 - Use only IDs from the provided thread list.
 
@@ -44556,7 +44566,9 @@ function formatThreads(threads) {
     return `Thread ${index + 1}
 ID: ${thread.id}
 Path: ${thread.path}
-Line: ${thread.line ?? "unknown"}
+Current line: ${thread.line ?? "unknown"}
+Original line: ${thread.originalLine ?? "unknown"}
+Outdated: ${thread.isOutdated ? "yes" : "no"}
 Comments:
 ${comments}`;
   }).join("\n\n");
@@ -44570,7 +44582,7 @@ function parseResponse(raw) {
       comments: Array.isArray(parsed.comments) ? parsed.comments.filter((comment) => typeof comment.line === "number" && typeof comment.body === "string").map((comment) => ({
         line: Math.max(1, Math.floor(comment.line)),
         body: comment.body.trim()
-      })) : []
+      })).filter((comment) => comment.body.length > 0) : []
     };
   } catch (err) {
     throw new Error(
@@ -44665,7 +44677,7 @@ function runReview(failureContext) {
         continue;
       }
       core4.info(`Reviewing ${file.filename} (${content.length} chars)`);
-      const existingFileThreads = existingThreadsByPath.get(file.filename) ?? [];
+      const existingFileThreads = getThreadsForChangedFile(file, existingThreadsByPath);
       const review = yield* reviewFile({
         filename: file.filename,
         content,
@@ -44687,20 +44699,21 @@ function runReview(failureContext) {
       const result = review.result;
       const lineCount = content.split("\n").length;
       const rightLines = file.patch ? parsePatchRightLines(file.patch) : /* @__PURE__ */ new Set();
-      const existingThreadLines = new Set(
-        existingFileThreads.map((thread) => thread.line).filter((line) => typeof line === "number")
-      );
       const validComments = result.comments.filter(
         (comment) => comment.line >= 1 && comment.line <= lineCount && rightLines.has(comment.line)
       );
-      const newComments = validComments.filter((comment) => !existingThreadLines.has(comment.line));
+      const dedupedComments = dedupeReviewComments(validComments);
+      const newComments = dedupedComments.filter((comment) => !isCoveredByExistingThread(comment, existingFileThreads));
       if (validComments.length < result.comments.length) {
         core4.warning(
           `Dropped ${result.comments.length - validComments.length} comment(s) with unresolvable line numbers in ${file.filename}`
         );
       }
-      if (newComments.length < validComments.length) {
-        core4.info(`Dropped ${validComments.length - newComments.length} duplicate comment(s) already covered by open thread(s) in ${file.filename}`);
+      if (dedupedComments.length < validComments.length) {
+        core4.info(`Dropped ${validComments.length - dedupedComments.length} duplicate comment(s) produced during this run in ${file.filename}`);
+      }
+      if (newComments.length < dedupedComments.length) {
+        core4.info(`Dropped ${dedupedComments.length - newComments.length} comment(s) already covered by open thread(s) in ${file.filename}`);
       }
       if (rightLines.size === 0) {
         core4.info(`No patch available for ${file.filename}; inline comments will not be posted`);
@@ -44762,7 +44775,7 @@ function resolveAddressedThreads(params) {
     if (threads.length === 0) {
       return;
     }
-    const changedByPath = new Map(params.changedFiles.map((file) => [file.filename, file]));
+    const changedByPath = buildChangedFileMap(params.changedFiles);
     const threadsByPath = groupThreadsByPath(threads);
     let resolvedCount = 0;
     for (const [path2, pathThreads] of threadsByPath) {
@@ -44770,17 +44783,25 @@ function resolveAddressedThreads(params) {
         core4.info(`Skipping thread resolution for ignored file: ${path2}`);
         continue;
       }
-      if (changedByPath.get(path2)?.status === "removed") {
-        core4.info(`Skipping thread resolution for removed file: ${path2}`);
+      const changedFile = changedByPath.get(path2);
+      if (changedFile?.status === "removed") {
+        core4.info(`Resolving ${pathThreads.length} AI reviewer thread(s) for removed file: ${path2}`);
+        for (const thread of pathThreads) {
+          const resolved = yield* resolveThreadBestEffort(thread.id);
+          if (resolved) {
+            resolvedCount++;
+          }
+        }
         continue;
       }
-      const content = yield* fetchFileContent(params.owner, params.repo, path2, params.headSha);
+      const fetchPath = changedFile?.filename ?? path2;
+      const content = yield* fetchFileContent(params.owner, params.repo, fetchPath, params.headSha);
       if (content === null) {
         core4.info(`Skipping thread resolution for unavailable file: ${path2}`);
         continue;
       }
       const resolution = yield* evaluateResolvedThreads({
-        filename: path2,
+        filename: fetchPath,
         content,
         styleGuide: params.styleGuide,
         model: params.model,
@@ -44794,12 +44815,74 @@ function resolveAddressedThreads(params) {
           core4.warning(`Ignoring model-selected unknown review thread ID: ${threadId}`);
           continue;
         }
-        yield* resolveReviewThread(threadId);
-        resolvedCount++;
+        const resolved = yield* resolveThreadBestEffort(threadId);
+        if (resolved) {
+          resolvedCount++;
+        }
       }
     }
     core4.info(`Resolved ${resolvedCount} addressed AI reviewer thread(s)`);
   });
+}
+function getThreadsForChangedFile(file, threadsByPath) {
+  const threads = [...threadsByPath.get(file.filename) ?? []];
+  if (file.previous_filename && file.previous_filename !== file.filename) {
+    threads.push(...threadsByPath.get(file.previous_filename) ?? []);
+  }
+  return threads;
+}
+function buildChangedFileMap(changedFiles) {
+  const files = /* @__PURE__ */ new Map();
+  for (const file of changedFiles) {
+    files.set(file.filename, file);
+    if (file.previous_filename) {
+      files.set(file.previous_filename, file);
+    }
+  }
+  return files;
+}
+function dedupeReviewComments(comments) {
+  const seenLines = /* @__PURE__ */ new Set();
+  const seenBodies = /* @__PURE__ */ new Set();
+  const deduped = [];
+  for (const comment of comments) {
+    const bodyKey = normalizeCommentBody(comment.body);
+    if (seenLines.has(comment.line) || seenBodies.has(bodyKey)) {
+      continue;
+    }
+    seenLines.add(comment.line);
+    seenBodies.add(bodyKey);
+    deduped.push(comment);
+  }
+  return deduped;
+}
+function isCoveredByExistingThread(comment, threads) {
+  const commentBody = normalizeCommentBody(comment.body);
+  return threads.some((thread) => {
+    const threadLines = [thread.line, thread.originalLine].filter((line) => typeof line === "number");
+    if (threadLines.includes(comment.line)) {
+      return true;
+    }
+    return thread.comments.some((threadComment) => {
+      const threadBody = normalizeCommentBody(threadComment.body);
+      return Boolean(threadBody) && (threadBody.includes(commentBody) || commentBody.includes(threadBody));
+    });
+  });
+}
+function normalizeCommentBody(body) {
+  return body.toLowerCase().replace(/<!--[^]*?-->/g, "").replace(/[`*_>#\[\]()]/g, "").replace(/\s+/g, " ").trim();
+}
+function resolveThreadBestEffort(threadId) {
+  return resolveReviewThread(threadId).pipe(
+    Effect_exports.map(() => {
+      core4.info(`Resolved addressed AI reviewer thread: ${threadId}`);
+      return true;
+    }),
+    Effect_exports.catchAll((error) => {
+      core4.warning(`Failed to resolve review thread ${threadId}: ${error.message}`);
+      return Effect_exports.succeed(false);
+    })
+  );
 }
 function groupThreadsByPath(threads) {
   const grouped = /* @__PURE__ */ new Map();

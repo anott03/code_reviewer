@@ -83,7 +83,7 @@ jobs:
 
 ## How the review is posted
 
-Before reviewing files, the action uses GitHub GraphQL to fetch unresolved review threads created by this reviewer. Those threads are included in the model prompt so previously reported issues are not reported again. As a safety net, any new inline comment on a line that already has an unresolved AI reviewer thread is dropped.
+Before reviewing files, the action uses GitHub GraphQL to fetch unresolved review threads created by this reviewer. Those threads are included in the model prompt so previously reported issues are not reported again. As a safety net, repeated comments produced in the same run are de-duplicated, and any new inline comment on a line that already has an unresolved AI reviewer thread is dropped.
 
 The action submits one PR review using `POST /repos/{owner}/{repo}/pulls/{pr_number}/reviews`:
 
@@ -91,7 +91,7 @@ The action submits one PR review using `POST /repos/{owner}/{repo}/pulls/{pr_num
 - If **no findings exist**, the review uses `event: APPROVE`.
 - Inline comments use `path`, `line`, and `side: RIGHT`.
 
-After a review is submitted, the action asks the model whether each pre-existing unresolved issue is clearly fixed in the current file and resolves only threads the model explicitly marks as addressed. Resolution failures are logged as warnings and do not fail the review.
+After a review is submitted, the action asks the model whether each pre-existing unresolved issue is still present in the current file and resolves threads the model marks as addressed. Threads for removed files are resolved directly. Resolution failures are logged as warnings and do not fail the review.
 
 If the action fails for any reason (Cloudflare auth error, model timeout, JSON parsing failure, etc.), it **does not approve** the PR. It posts a failure comment on the PR and fails the workflow.
 

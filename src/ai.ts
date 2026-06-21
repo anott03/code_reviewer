@@ -149,7 +149,7 @@ ${numbered}`;
 }
 
 function buildResolutionSystemMessage(styleGuide: string): string {
-  return `You are maintaining prior AI code review threads. Decide whether each prior thread's issue has clearly been addressed in the current code. Resolve only when the specific issue is no longer present. If uncertain, leave the thread unresolved.
+  return `You are maintaining prior AI code review threads. Decide whether each prior thread's issue is still present in the current code. Resolve a thread when the current file no longer clearly contains the exact issue raised by that thread. Leave a thread unresolved only when you can point to current code that still demonstrates the same issue.
 
 Use the style guide as context for the original review criteria:
 ${styleGuide}`;
@@ -179,8 +179,10 @@ function buildResolutionPrompt(
 }
 
 Rules:
-- Include a thread ID only if the exact issue raised in that thread is clearly fixed or no longer applies.
-- If a thread is still valid, partially addressed, ambiguous, or cannot be checked from this file, do not include it.
+- Include a thread ID if the exact issue raised in that thread is fixed, obsolete, or no longer visible anywhere in the current file.
+- If a thread is outdated, line numbers may no longer point at current code; search the whole file for the issue before deciding.
+- Do not keep a thread open merely because you cannot see the old code. Keep it open only if the same issue is still present in current code.
+- If a thread is still valid, partially addressed, or cannot be checked from this file, do not include it.
 - Do not resolve a thread merely because the code moved; resolve only when the issue is gone.
 - Use only IDs from the provided thread list.
 
@@ -197,7 +199,7 @@ function formatThreads(threads: OpenReviewThread[]): string {
       const comments = thread.comments
         .map((comment) => `- ${comment.authorLogin || 'unknown'}: ${comment.body}`)
         .join('\n');
-      return `Thread ${index + 1}\nID: ${thread.id}\nPath: ${thread.path}\nLine: ${thread.line ?? 'unknown'}\nComments:\n${comments}`;
+      return `Thread ${index + 1}\nID: ${thread.id}\nPath: ${thread.path}\nCurrent line: ${thread.line ?? 'unknown'}\nOriginal line: ${thread.originalLine ?? 'unknown'}\nOutdated: ${thread.isOutdated ? 'yes' : 'no'}\nComments:\n${comments}`;
     })
     .join('\n\n');
 }
@@ -215,6 +217,7 @@ function parseResponse(raw: string): FileReviewResult {
               line: Math.max(1, Math.floor(comment.line)),
               body: comment.body.trim(),
             }))
+            .filter((comment) => comment.body.length > 0)
         : [],
     };
   } catch (err) {
