@@ -70,6 +70,14 @@ function runReview(failureContext: Ref.Ref<FailureContext>): Effect.Effect<void,
     const changedFiles = yield* getChangedFiles({ owner, repo, prNumber });
     core.info(`Found ${changedFiles.length} changed file(s)`);
 
+    const existingThreads = yield* getUnresolvedReviewThreads({ owner, repo, prNumber }).pipe(
+      Effect.catchAll((error) => {
+        core.warning(`Unable to fetch existing review threads; duplicate suppression disabled: ${error.message}`);
+        return Effect.succeed<OpenReviewThread[]>([]);
+      })
+    );
+    const existingThreadsByPath = groupThreadsByPath(existingThreads);
+
     const fileSummaries: string[] = [];
     const comments: ReviewComment[] = [];
     const failures: string[] = [];
@@ -91,6 +99,7 @@ function runReview(failureContext: Ref.Ref<FailureContext>): Effect.Effect<void,
       }
 
       core.info(`Reviewing ${file.filename} (${content.length} chars)`);
+      const existingFileThreads = existingThreadsByPath.get(file.filename) ?? [];
       const review = yield* reviewFile({
         filename: file.filename,
         content,
@@ -98,6 +107,7 @@ function runReview(failureContext: Ref.Ref<FailureContext>): Effect.Effect<void,
         model: config.model,
         gatewayId: config.gateway_id,
         prContext,
+        existingThreads: existingFileThreads,
       }).pipe(
         Effect.map((result) => ({ _tag: 'Success' as const, result })),
         Effect.catchAll((error) => Effect.succeed({ _tag: 'Failure' as const, error }))
@@ -114,9 +124,15 @@ function runReview(failureContext: Ref.Ref<FailureContext>): Effect.Effect<void,
 
       const lineCount = content.split('\n').length;
       const rightLines = file.patch ? parsePatchRightLines(file.patch) : new Set<number>();
+      const existingThreadLines = new Set(
+        existingFileThreads
+          .map((thread) => thread.line)
+          .filter((line): line is number => typeof line === 'number')
+      );
       const validComments = result.comments.filter(
         (comment) => comment.line >= 1 && comment.line <= lineCount && rightLines.has(comment.line)
       );
+      const newComments = validComments.filter((comment) => !existingThreadLines.has(comment.line));
 
       if (validComments.length < result.comments.length) {
         core.warning(
@@ -124,16 +140,20 @@ function runReview(failureContext: Ref.Ref<FailureContext>): Effect.Effect<void,
         );
       }
 
+      if (newComments.length < validComments.length) {
+        core.info(`Dropped ${validComments.length - newComments.length} duplicate comment(s) already covered by open thread(s) in ${file.filename}`);
+      }
+
       if (rightLines.size === 0) {
         core.info(`No patch available for ${file.filename}; inline comments will not be posted`);
       }
 
-      if (result.summary || validComments.length > 0) {
-        const summary = result.summary || (validComments.length > 0 ? 'See inline comments.' : 'No issues.');
+      const summary = result.summary || (newComments.length > 0 ? 'See inline comments.' : '');
+      if (summary && (newComments.length > 0 || existingFileThreads.length === 0)) {
         fileSummaries.push(`### ${file.filename}\n\n${summary}`);
       }
 
-      for (const comment of validComments) {
+      for (const comment of newComments) {
         comments.push({
           path: file.filename,
           line: comment.line,
@@ -172,6 +192,7 @@ function runReview(failureContext: Ref.Ref<FailureContext>): Effect.Effect<void,
       model: config.model,
       gatewayId: config.gateway_id,
       prContext,
+      threads: existingThreads,
     }).pipe(
       Effect.catchAll((error) => {
         core.warning(`Unable to resolve addressed review threads: ${error.message}`);
@@ -192,13 +213,10 @@ function resolveAddressedThreads(params: {
   model: string;
   gatewayId: string;
   prContext: string;
+  threads: OpenReviewThread[];
 }): Effect.Effect<void, Error> {
   return Effect.gen(function* () {
-    const threads = yield* getUnresolvedReviewThreads({
-      owner: params.owner,
-      repo: params.repo,
-      prNumber: params.prNumber,
-    });
+    const threads = params.threads;
 
     if (threads.length === 0) {
       return;

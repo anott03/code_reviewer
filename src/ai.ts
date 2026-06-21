@@ -19,13 +19,14 @@ interface ReviewFileArgs {
   model: string;
   gatewayId: string;
   prContext?: string;
+  existingThreads?: OpenReviewThread[];
 }
 
 export function reviewFile(args: ReviewFileArgs): Effect.Effect<FileReviewResult, Error> {
   return Effect.gen(function* () {
     const messages = [
       { role: 'system', content: buildSystemMessage(args.styleGuide) },
-      { role: 'user', content: buildUserPrompt(args.filename, args.content, args.prContext) },
+      { role: 'user', content: buildUserPrompt(args.filename, args.content, args.prContext, args.existingThreads ?? []) },
     ];
 
     const raw = yield* requestChatCompletion({ model: args.model, gatewayId: args.gatewayId, messages });
@@ -107,7 +108,12 @@ point that you raise.
 ${styleGuide}`;
 }
 
-function buildUserPrompt(filename: string, content: string, prContext?: string): string {
+function buildUserPrompt(
+  filename: string,
+  content: string,
+  prContext?: string,
+  existingThreads: OpenReviewThread[] = []
+): string {
   const numbered = content
     .split('\n')
     .map((line, index) => `${index + 1}: ${line}`)
@@ -115,6 +121,10 @@ function buildUserPrompt(filename: string, content: string, prContext?: string):
 
   const contextBlock = prContext
     ? `Consider the following PR context while reviewing:\n${prContext}\n`
+    : '';
+
+  const existingThreadsBlock = existingThreads.length > 0
+    ? `Existing unresolved AI reviewer threads for this file. Do not repeat any issue already covered by these threads; only report new, distinct issues:\n${formatThreads(existingThreads)}\n`
     : '';
 
   return `Review the file "${filename}" below against the style guide. Return only valid JSON with this exact structure (do not wrap it in markdown code fences):
@@ -131,8 +141,9 @@ Rules:
 - Provide actionable feedback; avoid generic praise.
 - Keep comments concise and grounded in the style guide.
 - Take the PR context into account so feedback is relevant to the change being attempted.
+- Do not report an issue that is already covered by an existing unresolved AI reviewer thread.
 
-${contextBlock}File:
+${contextBlock}${existingThreadsBlock}File:
 ${numbered}`;
 }
 
@@ -158,14 +169,7 @@ function buildResolutionPrompt(
     ? `Consider the following PR context while evaluating the threads:\n${prContext}\n`
     : '';
 
-  const threadBlock = threads
-    .map((thread, index) => {
-      const comments = thread.comments
-        .map((comment) => `- ${comment.authorLogin || 'unknown'}: ${comment.body}`)
-        .join('\n');
-      return `Thread ${index + 1}\nID: ${thread.id}\nPath: ${thread.path}\nLine: ${thread.line ?? 'unknown'}\nComments:\n${comments}`;
-    })
-    .join('\n\n');
+  const threadBlock = formatThreads(threads);
 
   return `Evaluate whether these unresolved review threads for "${filename}" have been addressed by the current file. Return only valid JSON with this exact structure (do not wrap it in markdown code fences):
 
@@ -184,6 +188,17 @@ ${threadBlock}
 
 Current file:
 ${numbered}`;
+}
+
+function formatThreads(threads: OpenReviewThread[]): string {
+  return threads
+    .map((thread, index) => {
+      const comments = thread.comments
+        .map((comment) => `- ${comment.authorLogin || 'unknown'}: ${comment.body}`)
+        .join('\n');
+      return `Thread ${index + 1}\nID: ${thread.id}\nPath: ${thread.path}\nLine: ${thread.line ?? 'unknown'}\nComments:\n${comments}`;
+    })
+    .join('\n\n');
 }
 
 function parseResponse(raw: string): FileReviewResult {

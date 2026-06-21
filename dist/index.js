@@ -44426,7 +44426,7 @@ function reviewFile(args2) {
   return Effect_exports.gen(function* () {
     const messages = [
       { role: "system", content: buildSystemMessage(args2.styleGuide) },
-      { role: "user", content: buildUserPrompt(args2.filename, args2.content, args2.prContext) }
+      { role: "user", content: buildUserPrompt(args2.filename, args2.content, args2.prContext, args2.existingThreads ?? []) }
     ];
     const raw = yield* requestChatCompletion({ model: args2.model, gatewayId: args2.gatewayId, messages });
     return yield* trySync(() => parseResponse(raw));
@@ -44492,10 +44492,13 @@ point that you raise.
 **Style guide:**
 ${styleGuide}`;
 }
-function buildUserPrompt(filename, content, prContext) {
+function buildUserPrompt(filename, content, prContext, existingThreads = []) {
   const numbered = content.split("\n").map((line, index) => `${index + 1}: ${line}`).join("\n");
   const contextBlock = prContext ? `Consider the following PR context while reviewing:
 ${prContext}
+` : "";
+  const existingThreadsBlock = existingThreads.length > 0 ? `Existing unresolved AI reviewer threads for this file. Do not repeat any issue already covered by these threads; only report new, distinct issues:
+${formatThreads(existingThreads)}
 ` : "";
   return `Review the file "${filename}" below against the style guide. Return only valid JSON with this exact structure (do not wrap it in markdown code fences):
 
@@ -44511,8 +44514,9 @@ Rules:
 - Provide actionable feedback; avoid generic praise.
 - Keep comments concise and grounded in the style guide.
 - Take the PR context into account so feedback is relevant to the change being attempted.
+- Do not report an issue that is already covered by an existing unresolved AI reviewer thread.
 
-${contextBlock}File:
+${contextBlock}${existingThreadsBlock}File:
 ${numbered}`;
 }
 function buildResolutionSystemMessage(styleGuide) {
@@ -44526,15 +44530,7 @@ function buildResolutionPrompt(filename, content, threads, prContext) {
   const contextBlock = prContext ? `Consider the following PR context while evaluating the threads:
 ${prContext}
 ` : "";
-  const threadBlock = threads.map((thread, index) => {
-    const comments = thread.comments.map((comment) => `- ${comment.authorLogin || "unknown"}: ${comment.body}`).join("\n");
-    return `Thread ${index + 1}
-ID: ${thread.id}
-Path: ${thread.path}
-Line: ${thread.line ?? "unknown"}
-Comments:
-${comments}`;
-  }).join("\n\n");
+  const threadBlock = formatThreads(threads);
   return `Evaluate whether these unresolved review threads for "${filename}" have been addressed by the current file. Return only valid JSON with this exact structure (do not wrap it in markdown code fences):
 
 {
@@ -44552,6 +44548,17 @@ ${threadBlock}
 
 Current file:
 ${numbered}`;
+}
+function formatThreads(threads) {
+  return threads.map((thread, index) => {
+    const comments = thread.comments.map((comment) => `- ${comment.authorLogin || "unknown"}: ${comment.body}`).join("\n");
+    return `Thread ${index + 1}
+ID: ${thread.id}
+Path: ${thread.path}
+Line: ${thread.line ?? "unknown"}
+Comments:
+${comments}`;
+  }).join("\n\n");
 }
 function parseResponse(raw) {
   const cleaned = extractJson(raw);
@@ -44633,6 +44640,13 @@ function runReview(failureContext) {
     const styleGuide = yield* fetchStyleGuide(config.style_guide_url);
     const changedFiles = yield* getChangedFiles({ owner, repo, prNumber });
     core4.info(`Found ${changedFiles.length} changed file(s)`);
+    const existingThreads = yield* getUnresolvedReviewThreads({ owner, repo, prNumber }).pipe(
+      Effect_exports.catchAll((error) => {
+        core4.warning(`Unable to fetch existing review threads; duplicate suppression disabled: ${error.message}`);
+        return Effect_exports.succeed([]);
+      })
+    );
+    const existingThreadsByPath = groupThreadsByPath(existingThreads);
     const fileSummaries = [];
     const comments = [];
     const failures2 = [];
@@ -44650,13 +44664,15 @@ function runReview(failureContext) {
         continue;
       }
       core4.info(`Reviewing ${file.filename} (${content.length} chars)`);
+      const existingFileThreads = existingThreadsByPath.get(file.filename) ?? [];
       const review = yield* reviewFile({
         filename: file.filename,
         content,
         styleGuide,
         model: config.model,
         gatewayId: config.gateway_id,
-        prContext
+        prContext,
+        existingThreads: existingFileThreads
       }).pipe(
         Effect_exports.map((result2) => ({ _tag: "Success", result: result2 })),
         Effect_exports.catchAll((error) => Effect_exports.succeed({ _tag: "Failure", error }))
@@ -44670,24 +44686,31 @@ function runReview(failureContext) {
       const result = review.result;
       const lineCount = content.split("\n").length;
       const rightLines = file.patch ? parsePatchRightLines(file.patch) : /* @__PURE__ */ new Set();
+      const existingThreadLines = new Set(
+        existingFileThreads.map((thread) => thread.line).filter((line) => typeof line === "number")
+      );
       const validComments = result.comments.filter(
         (comment) => comment.line >= 1 && comment.line <= lineCount && rightLines.has(comment.line)
       );
+      const newComments = validComments.filter((comment) => !existingThreadLines.has(comment.line));
       if (validComments.length < result.comments.length) {
         core4.warning(
           `Dropped ${result.comments.length - validComments.length} comment(s) with unresolvable line numbers in ${file.filename}`
         );
       }
+      if (newComments.length < validComments.length) {
+        core4.info(`Dropped ${validComments.length - newComments.length} duplicate comment(s) already covered by open thread(s) in ${file.filename}`);
+      }
       if (rightLines.size === 0) {
         core4.info(`No patch available for ${file.filename}; inline comments will not be posted`);
       }
-      if (result.summary || validComments.length > 0) {
-        const summary5 = result.summary || (validComments.length > 0 ? "See inline comments." : "No issues.");
+      const summary5 = result.summary || (newComments.length > 0 ? "See inline comments." : "");
+      if (summary5 && (newComments.length > 0 || existingFileThreads.length === 0)) {
         fileSummaries.push(`### ${file.filename}
 
 ${summary5}`);
       }
-      for (const comment of validComments) {
+      for (const comment of newComments) {
         comments.push({
           path: file.filename,
           line: comment.line,
@@ -44722,7 +44745,8 @@ ${failures2.join("\n")}`));
       styleGuide,
       model: config.model,
       gatewayId: config.gateway_id,
-      prContext
+      prContext,
+      threads: existingThreads
     }).pipe(
       Effect_exports.catchAll((error) => {
         core4.warning(`Unable to resolve addressed review threads: ${error.message}`);
@@ -44733,11 +44757,7 @@ ${failures2.join("\n")}`));
 }
 function resolveAddressedThreads(params) {
   return Effect_exports.gen(function* () {
-    const threads = yield* getUnresolvedReviewThreads({
-      owner: params.owner,
-      repo: params.repo,
-      prNumber: params.prNumber
-    });
+    const threads = params.threads;
     if (threads.length === 0) {
       return;
     }
