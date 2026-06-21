@@ -44454,6 +44454,7 @@ function requestChatCompletion(args2) {
     }
     core3.debug(`Using Cloudflare account ID: ${accountId}`);
     const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`;
+    const max_tokens = () => args2.model.toLowerCase().indexOf("gpt-5") != -1 ? { max_completion_tokens: 8192 } : { max_tokens: 8192 };
     const res = yield* tryPromise3(
       () => fetch(url, {
         method: "POST",
@@ -44465,7 +44466,7 @@ function requestChatCompletion(args2) {
         body: JSON.stringify({
           model: args2.model,
           messages: args2.messages,
-          max_tokens: 8192,
+          ...max_tokens(),
           temperature: 0.2
         })
       })
