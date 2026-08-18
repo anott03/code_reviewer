@@ -44737,7 +44737,7 @@ ${summary5}`);
 ${failures2.join("\n")}`));
     }
     const hasFindings = comments.length > 0 || fileSummaries.length > 0;
-    const reviewEvent = hasFindings ? "REQUEST_CHANGES" : "APPROVE";
+    const reviewEvent = hasFindings ? "REQUEST_CHANGES" : "COMMENT";
     const reviewBody = buildReviewBody(fileSummaries, hasFindings);
     core4.info(`Submitting ${reviewEvent} review with ${comments.length} inline comment(s)`);
     yield* createReview({

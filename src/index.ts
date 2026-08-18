@@ -167,7 +167,7 @@ function runReview(failureContext: Ref.Ref<FailureContext>): Effect.Effect<void,
     }
 
     const hasFindings = comments.length > 0 || fileSummaries.length > 0;
-    const reviewEvent: 'APPROVE' | 'REQUEST_CHANGES' = hasFindings ? 'REQUEST_CHANGES' : 'APPROVE';
+    const reviewEvent: 'COMMENT' | 'REQUEST_CHANGES' = hasFindings ? 'REQUEST_CHANGES' : 'COMMENT';
     const reviewBody = buildReviewBody(fileSummaries, hasFindings);
 
     core.info(`Submitting ${reviewEvent} review with ${comments.length} inline comment(s)`);
