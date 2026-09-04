@@ -1,0 +1,49 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "code-reviewer",
+  "main": "apps/worker/src/index.ts",
+  "compatibility_date": "2026-09-04",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "vars": {
+    "GITHUB_API_URL": "https://api.github.com",
+    "GITHUB_OIDC_AUDIENCE": "code-reviewer",
+    "REVIEW_WORKFLOW_FILE": "ai-reviewer.yml",
+    "REVIEW_CONFIG_FILE": ".ai-reviewer.yml",
+    "REVIEWER_VERSION": "dev"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "code-reviewer",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "DISPATCH_QUEUE",
+        "queue": "code-reviewer-dispatch"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "code-reviewer-dispatch",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_retries": 5,
+        "dead_letter_queue": "code-reviewer-dispatch-dlq"
+      }
+    ]
+  }
+}

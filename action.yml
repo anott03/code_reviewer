@@ -1,18 +1,38 @@
-name: 'AI Code Reviewer'
-description: 'Reviews pull requests against a configurable style guide using Cloudflare AI Gateway'
-author: 'Amitav'
+name: AI Code Reviewer
+description: Review pull requests with a Pi orchestrator and specialist agents
+author: Amitav
 inputs:
-  config:
-    description: 'Path to the AI reviewer configuration file'
-    required: false
-    default: '.ai-reviewer.yml'
-  github-token:
-    description: 'GitHub token for reading PR files and posting reviews'
-    required: false
-    default: ${{ github.token }}
+  control-plane-url:
+    description: URL of the reviewer control plane
+    required: true
+  review-run-id:
+    description: Opaque review run ID supplied by the control plane
+    required: true
+  pr-number:
+    description: Pull request number
+    required: true
+  head-sha:
+    description: Pull request head commit
+    required: true
+  base-sha:
+    description: Pull request base commit
+    required: true
 runs:
-  using: 'node20'
-  main: 'dist/index.js'
+  using: composite
+  steps:
+    - name: Set up Node for Pi
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22.19.0'
+    - name: Run reviewer
+      shell: bash
+      env:
+        INPUT_CONTROL_PLANE_URL: ${{ inputs.control-plane-url }}
+        INPUT_REVIEW_RUN_ID: ${{ inputs.review-run-id }}
+        INPUT_PR_NUMBER: ${{ inputs.pr-number }}
+        INPUT_HEAD_SHA: ${{ inputs.head-sha }}
+        INPUT_BASE_SHA: ${{ inputs.base-sha }}
+      run: node "$GITHUB_ACTION_PATH/dist/action/main.mjs"
 branding:
-  icon: 'eye'
-  color: 'orange'
+  icon: eye
+  color: orange
