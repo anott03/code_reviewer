@@ -97,6 +97,7 @@ const request = (environment: GitHubEnvironment, token: string, operation: strin
         headers: {
           accept: "application/vnd.github+json",
           authorization: `Bearer ${token}`,
+          "user-agent": "code-reviewer-worker",
           "x-github-api-version": "2026-03-10",
           ...init.headers,
         },

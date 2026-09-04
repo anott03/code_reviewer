@@ -13,6 +13,12 @@ await build({
   sourcemap: false,
   minify: true,
   legalComments: "none",
+  define: {
+    // Match Pi's own bundler: without this, Pi's internal-process guard treats
+    // our single-file bundle as a directly-invoked coordinator entrypoint and
+    // throws at import time.
+    PI_BUNDLED_NODE: "true",
+  },
   banner: {
     js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);",
   },
