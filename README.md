@@ -1,125 +1,170 @@
 # AI Code Reviewer
 
-A GitHub Action that reviews pull requests against a configurable style guide using [Cloudflare AI Gateway](https://developers.cloudflare.com/ai-gateway/).
+A GitHub App and Action that review pull requests with a Pi orchestrator and specialist agents. Application control flow, validation, concurrency, retries, services, and errors use Effect.
 
-For every changed file in a PR, the action fetches the full file content at the PR's head commit, sends it to an AI model together with the style guide, and posts a PR review with a summary body and inline comments.
+## Architecture
 
-## Features
+The Cloudflare Worker is the control plane. It verifies GitHub App webhooks, stores review-run state in D1, queues workflow dispatches, validates GitHub Actions OIDC callbacks, and publishes reviews with GitHub App credentials.
 
-- Single AI call per changed file (keeps context small and line numbers accurate)
-- Config-driven style guide URL, model, AI Gateway, and ignore patterns
-- Inline review comments mapped to the right-hand side of the diff
-- Skips binary files, removed files, and files over 100 KB
-- One summary review body aggregating findings per file
-- Suppresses repeat comments for issues already covered by the action's unresolved review threads
-- Best-effort resolution of the action's own open review threads when the underlying issue appears addressed
+The GitHub Action is the execution plane. It checks the exact commit, starts isolated Pi sessions, and sends a schema-validated report to the Worker. The action never receives a GitHub App private key or write-capable installation token.
 
-## Setup in a target repository
+```text
+GitHub pull_request webhook
+          |
+          v
+Cloudflare Worker -> D1 -> Queue -> workflow_dispatch
+                                      |
+                                      v
+                              GitHub Action
+                                      |
+                              Pi orchestrator
+                             /       |        \
+                    correctness  security  code-quality
+                                      |
+                                      v
+                              final review report
+                                      |
+                                      v
+Cloudflare Worker -> validate current diff -> GitHub review
+```
 
-### 1. Create `.ai-reviewer.yml` in the repo root
+## Agent security
+
+Reviewed repositories are untrusted input.
+
+- Pi uses an explicit `ResourceLoader`. Repository extensions, agents, skills, prompts, and `AGENTS.md` files are not loaded.
+- Agents have no shell, edit, write, or network tools.
+- Specialist agents can only list, search, and read repository files through root-confined tools.
+- Repository tools reject absolute paths, `.git`, `node_modules`, oversized files, binaries, and symlinks that leave the checkout.
+- Only the orchestrator can delegate work and complete a review.
+- Every final finding must cite an ID produced by a specialist.
+- The Worker validates the current PR head and right-side diff lines again before publishing.
+- Configuration comes from the base commit, so the pull request cannot disable reviewers or replace their prompts.
+
+## Reviewers
+
+The first version runs three required specialists:
+
+- `correctness` checks behavior, regressions, state, concurrency, and edge cases.
+- `security` checks trust boundaries, authorization, injection, secrets, workflows, and unsafe access.
+- `code-quality` reports maintainability problems with concrete correctness or operational impact.
+
+The orchestrator runs enabled specialists with bounded concurrency, rejects unsupported sources, and combines duplicate findings. Deterministic filtering then removes invalid diff locations, exact duplicate fingerprints, existing open findings, ignored files, and findings over configured limits.
+
+## Repository configuration
+
+Add `.ai-reviewer.yml` to the repository's default branch. See [`.ai-reviewer-example.yml`](./.ai-reviewer-example.yml).
 
 ```yaml
-style_guide_url: https://raw.githubusercontent.com/org/style-guides/main/STYLE_GUIDE.md
-model: "@cf/moonshotai/kimi-k2.6"
-gateway_id: default
+version: 1
+model: cloudflare-ai-gateway/workers-ai/@cf/moonshotai/kimi-k2.7-code
+thinking: high
+reviewers:
+  correctness:
+    enabled: true
+  security:
+    enabled: true
+  code-quality:
+    enabled: true
+max_concurrency: 3
+fail_on: high
 ignore:
   - "**/*.lock"
   - "dist/**"
-  - "*.min.js"
+max_files: 200
+max_file_bytes: 200000
+max_findings: 50
+max_findings_per_file: 10
 ```
 
-| Field | Required | Description |
-|---|---|---|
-| `style_guide_url` | yes | URL to the markdown style guide |
-| `model` | no | Model name (default: `@cf/moonshotai/kimi-k2.6`) |
-| `gateway_id` | no | Cloudflare AI Gateway ID (default: `default`) |
-| `ignore` | no | Array of glob patterns for files to skip |
-| `github-token` | no | GitHub token (default: `${{ github.token }}`) |
+If the file does not exist, the Worker uses the defaults above.
 
-### 2. Add Cloudflare secrets
+## Consumer workflow
 
-In the target repository, add two secrets:
+Install the GitHub App, add the model-provider secrets, and copy [the example workflow](./.github-example.yml/workflows/ai-reviewer.yml) to `.github/workflows/ai-reviewer.yml`.
 
-- `CLOUDFLARE_ACCOUNT_ID` — from the Cloudflare dashboard right-hand sidebar
-- `CLOUDFLARE_API_TOKEN` — create at **Cloudflare dashboard → My Profile → API Tokens → Create Token**
+The default model runs on Cloudflare Workers AI through an AI Gateway. The model identifier is `cloudflare-ai-gateway/workers-ai/@cf/...`; any model from the Workers AI catalog works. Three secrets are required:
 
-When creating the token, use the **Custom token** template and grant:
+- `CLOUDFLARE_API_TOKEN`, a Cloudflare API token with Workers AI access
+- `CLOUDFLARE_ACCOUNT_ID`
+- `CLOUDFLARE_GATEWAY_ID`, the AI Gateway ID
 
-- **Account** > **AI Gateway** > **Read/Write**
+The workflow maps them to the `CLOUDFLARE_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, and `CLOUDFLARE_GATEWAY_ID` environment variables the action reads. The API key is consumed and removed from the environment before review execution.
 
-Do not use the **Global API Key**; the action expects a bearer-style **API Token**.
-
-### 3. Add a workflow
-
-`.github/workflows/ai-reviewer.yml`:
+The workflow must remain on the default branch and grant only:
 
 ```yaml
-name: AI Code Review
-
-on:
-  pull_request:
-    types: [opened, synchronize]
-
-jobs:
-  review:
-    runs-on: ubuntu-latest
-    permissions:
-      pull-requests: write
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-      - uses: <your-org>/ai-code-reviewer@v1
-        with:
-          # github-token is optional; it defaults to ${{ github.token }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-        env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: read
 ```
 
-> Replace `<your-org>/ai-code-reviewer@v1` with the path to this action in your GitHub org.
+The Worker dispatches this workflow for opened, synchronized, reopened, and ready-for-review pull requests. Draft pull requests are ignored.
 
-## How the review is posted
+## GitHub App permissions
 
-Before reviewing files, the action uses GitHub GraphQL to fetch unresolved review threads created by this reviewer. Those threads are included in the model prompt so previously reported issues are not reported again. As a safety net, repeated comments produced in the same run are de-duplicated, and any new inline comment on a line that already has an unresolved AI reviewer thread is dropped.
+Configure the App with:
 
-The action submits one PR review using `POST /repos/{owner}/{repo}/pulls/{pr_number}/reviews`:
+- Actions: read and write
+- Contents: read
+- Metadata: read
+- Pull requests: read and write
+- Issues: read and write
 
-- If **findings exist** (inline comments or per-file summaries), the review uses `event: REQUEST_CHANGES`.
-- If **no findings exist**, the review uses `event: APPROVE`.
-- Inline comments use `path`, `line`, and `side: RIGHT`.
+Subscribe it to pull request webhooks. Point its webhook URL at `/webhooks/github`.
 
-After a review is submitted, the action asks the model whether each pre-existing unresolved issue is still present in the current file and resolves threads the model marks as addressed. Threads for removed files are resolved directly. Resolution failures are logged as warnings and do not fail the review.
+## Worker configuration
 
-If the action fails for any reason (Cloudflare auth error, model timeout, JSON parsing failure, etc.), it **does not approve** the PR. It posts a failure comment on the PR and fails the workflow.
+`wrangler.jsonc` defines D1 and Queue bindings. Before deployment, replace the placeholder D1 database ID and provision the queue resources.
+
+Required Worker secrets:
+
+- `GITHUB_APP_ID`
+- `GITHUB_APP_PRIVATE_KEY`, an unencrypted PKCS#8 PEM
+- `GITHUB_WEBHOOK_SECRET`
+
+The action requests OIDC tokens with audience `code-reviewer`. The Worker also requires the OIDC `repository`, `repository_id`, `run_id`, `run_attempt`, `event_name`, and `job_workflow_ref` claims to match the stored run.
+
+## Run states
+
+D1 records these states:
+
+```text
+queued -> dispatched -> running -> publishing -> completed
+                         |              |
+                         +-> failed     +-> failed
+
+Any unfinished older run for the same pull request becomes superseded when a new head arrives.
+```
+
+Webhook delivery IDs and repository, PR, head combinations are unique. Published review bodies include an opaque run marker, and inline comments include issue fingerprints.
 
 ## Development
 
-Install dependencies:
+Requirements:
 
-```bash
-npm install
+- Node 22.19 or newer
+- pnpm 10
+
+```shell
+pnpm install
+pnpm run types
+pnpm run typecheck
+pnpm run test
+pnpm run lint
+pnpm run build
 ```
 
-Typecheck:
+`pnpm run build:action` creates `dist/action/main.mjs`. Commit it with action source changes. `pnpm run build:worker` runs a Wrangler dry-run build and does not deploy.
 
-```bash
-npm run typecheck
-```
+Tests use ordinary Vitest for contracts and action services. Worker tests run in the Cloudflare Workers runtime with real local D1 bindings.
 
-Build the GitHub Actions bundle (commit the resulting `dist/index.js`):
+## Failure behavior
 
-```bash
-npm run build
-```
+The reviewer fails closed.
 
-## Notes and limitations
-
-- The workflow must grant `pull-requests: write` (or at least `pull-requests: read`) permission, otherwise the GitHub API returns 404 when listing PR files.
-- Files larger than 100 KB are skipped.
-- Binary files are detected by checking for null bytes in the downloaded content.
-- Each changed file is reviewed in a separate AI request to stay within context windows.
-- Resolving previous review threads requires `pull-requests: write` permission and only applies to threads owned by this reviewer.
-- If existing review threads cannot be fetched, the action still reviews the PR but duplicate suppression and automatic resolution are skipped for that run.
+- Missing specialists, invalid model output, stale heads, invalid OIDC claims, and invalid diff locations prevent approval.
+- The action reports a sanitized failure to the Worker.
+- The Worker posts a failure comment and marks the run failed.
+- A completed or superseded run cannot publish again.
