@@ -49,7 +49,7 @@ The first version runs three required specialists:
 - `security` checks trust boundaries, authorization, injection, secrets, workflows, and unsafe access.
 - `code-quality` reports maintainability problems with concrete correctness or operational impact.
 
-The orchestrator runs enabled specialists with bounded concurrency, rejects unsupported sources, and combines duplicate findings. Deterministic filtering then removes invalid diff locations, exact duplicate fingerprints, existing open findings, ignored files, and findings over configured limits.
+The orchestrator runs enabled specialists with bounded concurrency, rejects unsupported sources, and combines duplicate findings. Each model response is capped at 32,768 output tokens or the model's lower limit. Deterministic filtering then removes invalid diff locations, exact duplicate fingerprints, existing open findings, ignored files, and findings over configured limits.
 
 ## Repository configuration
 
@@ -167,6 +167,7 @@ Tests use ordinary Vitest for contracts and action services. Worker tests run in
 The reviewer fails closed.
 
 - Missing specialists, invalid model output, stale heads, invalid OIDC claims, and invalid diff locations prevent approval.
+- Model errors, aborted responses, and output token exhaustion fail the review even if Pi returns without throwing. Provider error messages are redacted before reporting.
 - The action reports a sanitized failure to the Worker.
 - The Worker posts a failure comment and marks the run failed.
 - A completed or superseded run cannot publish again.

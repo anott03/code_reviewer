@@ -1,5 +1,5 @@
 import { Context, Deferred, Effect, Layer, Runtime, Schedule, Schema } from "effect";
-import { createExtensionRuntime, createAgentSession, defineTool, ModelRuntime, SessionManager, SettingsManager, type ResourceLoader } from "@earendil-works/pi-coding-agent";
+import { createExtensionRuntime, createAgentSession, defineTool, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type ResourceLoader } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { AgentExecutionError, ReviewValidationError } from "../../../packages/contracts/src/errors.js";
@@ -28,6 +28,21 @@ const logProgress = (manifest: ReviewManifest, reviewer: ReviewerId | "orchestra
   );
 
 const logValue = (value: string) => JSON.stringify(redactSecrets(value).slice(0, 300));
+
+const maxReviewResponseTokens = 32_768;
+
+const promptSession = (session: AgentSession, reviewer: ReviewerId | "orchestrator", task: string) =>
+  Effect.gen(function* () {
+    yield* Effect.tryPromise({
+      try: () => session.prompt(task),
+      catch: (cause) => new AgentExecutionError({ agent: reviewer, message: "Pi session failed", cause }),
+    }).pipe(Effect.onInterrupt(() => Effect.promise(() => session.abort())));
+    const lastAssistant = session.messages.findLast((message) => message.role === "assistant");
+    if (lastAssistant && (lastAssistant.stopReason === "error" || lastAssistant.stopReason === "aborted" || lastAssistant.stopReason === "length")) {
+      const detail = lastAssistant.errorMessage ?? (lastAssistant.stopReason === "length" ? "Model response exceeded its output token limit" : "Model request did not complete");
+      return yield* Effect.fail(new AgentExecutionError({ agent: reviewer, message: `Pi ${lastAssistant.stopReason}: ${redactSecrets(detail).slice(0, 4_000)}` }));
+    }
+  });
 
 const SeverityTool = Type.Union([
   Type.Literal("critical"),
@@ -218,12 +233,7 @@ const runSpecialist = (
       ({ session }) => Effect.sync(() => session.dispose()),
     );
 
-    yield* Effect.tryPromise({
-      try: () => session.session.prompt(task),
-      catch: (cause) => new AgentExecutionError({ agent: reviewer, message: "Pi specialist failed", cause }),
-    }).pipe(
-      Effect.onInterrupt(() => Effect.promise(() => session.session.abort())),
-    );
+    yield* promptSession(session.session, reviewer, task);
 
     if (!(yield* Deferred.isDone(submitted))) {
       return yield* Effect.fail(new AgentExecutionError({ agent: reviewer, message: "Specialist finished without calling submit_findings" }));
@@ -300,13 +310,14 @@ export const PiReviewLive = Layer.effect(
           });
           delete process.env[credentialName];
         }
-        const model = modelRuntime.getModel(provider, modelId);
-        if (!model) {
+        const configuredModel = modelRuntime.getModel(provider, modelId);
+        if (!configuredModel) {
           return yield* Effect.fail(new AgentExecutionError({ agent: "orchestrator", message: `Pi does not know model ${configuration.model}` }));
         }
+        const model = { ...configuredModel, maxTokens: Math.min(configuredModel.maxTokens, maxReviewResponseTokens) };
 
         const runPromise = Runtime.runPromise(yield* Effect.runtime<never>());
-        yield* logProgress(manifest, "orchestrator", "Starting review.");
+        yield* logProgress(manifest, "orchestrator", `Starting review. Model: ${logValue(configuration.model)}.`);
         yield* logProgress(manifest, "orchestrator", "Review still in progress.").pipe(
           Effect.schedule(Schedule.spaced("60 seconds")),
           Effect.forkScoped,
@@ -388,10 +399,7 @@ export const PiReviewLive = Layer.effect(
           ({ session }) => Effect.sync(() => session.dispose()),
         );
 
-        yield* Effect.tryPromise({
-          try: () => session.session.prompt(`Review pull request #${manifest.prNumber}. Required specialists: ${required.join(", ")}. Delegate them in one call, then deduplicate their findings and complete the review.`),
-          catch: (cause) => new AgentExecutionError({ agent: "orchestrator", message: "Pi orchestrator failed", cause }),
-        }).pipe(Effect.onInterrupt(() => Effect.promise(() => session.session.abort())));
+        yield* promptSession(session.session, "orchestrator", `Review pull request #${manifest.prNumber}. Required specialists: ${required.join(", ")}. Delegate them in one call, then deduplicate their findings and complete the review.`);
         if (!(yield* Deferred.isDone(finalReport))) {
           return yield* Effect.fail(new AgentExecutionError({ agent: "orchestrator", message: "Orchestrator finished without calling complete_review" }));
         }
