@@ -399,7 +399,7 @@ export const PiReviewLive = Layer.effect(
           ({ session }) => Effect.sync(() => session.dispose()),
         );
 
-        yield* promptSession(session.session, "orchestrator", `Review pull request #${manifest.prNumber} (${manifest.title}). Required specialists: ${required.join(", ")}. Delegate them in one call, then deduplicate their findings and complete the review.`);
+        yield* promptSession(session.session, "orchestrator", `Review pull request #${manifest.prNumber}. Required specialists: ${required.join(", ")}. Delegate them in one call, then deduplicate their findings and complete the review.`);
         if (!(yield* Deferred.isDone(finalReport))) {
           return yield* Effect.fail(new AgentExecutionError({ agent: "orchestrator", message: "Orchestrator finished without calling complete_review" }));
         }

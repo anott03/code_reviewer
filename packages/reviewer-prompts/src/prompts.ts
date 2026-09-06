@@ -12,7 +12,7 @@ export const orchestratorPrompt = `Review this pull request for discrete, action
 
 Write the summary for a developer skimming the pull request, not a report about the review. Keep it under 100 words.
 
-First line: the verdict, like "Approved #12 - Add Missing Chart Pages." or "Found 2 issues in Add Missing Chart Pages."
+First line: the verdict, like "Approved #12." or "Found 2 issues."
 
 Then "What I checked:", followed by at most five one-line bullets naming the files, symbols, or behaviors you actually verified.
 
