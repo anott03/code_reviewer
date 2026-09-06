@@ -95,6 +95,12 @@ const startRoute = (request: Request) =>
     yield* store.mark(run.id, "running", { githubRunId: payload.githubRunId, githubRunAttempt: payload.githubRunAttempt });
     const github = yield* GitHubService;
     const review = yield* github.loadReview({ ...run, github_run_id: payload.githubRunId, github_run_attempt: payload.githubRunAttempt, status: "running" });
+    yield* github.reactToReviewStart(run).pipe(
+      Effect.timeout("10 seconds"),
+      Effect.catchAll((error) => Effect.logWarning("Unable to add review started reaction; continuing review").pipe(
+        Effect.annotateLogs({ run_id: run.id, repository: `${run.owner}/${run.repo}`, pr_number: run.pr_number, error_type: error._tag }),
+      )),
+    );
     return Response.json(review, { headers: { "cache-control": "no-store" } });
   });
 
