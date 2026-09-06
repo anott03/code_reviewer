@@ -5,12 +5,12 @@ import { ReviewValidationError } from "../../../packages/contracts/src/errors.js
 import type { ReviewConfiguration } from "../../../packages/contracts/src/config.js";
 import type { FinalReview, Finding, ReviewManifest } from "../../../packages/contracts/src/review.js";
 
-const severityRank: Readonly<Record<Finding["severity"], number>> = {
+const severityRank = {
   critical: 4,
   high: 3,
   medium: 2,
   low: 1,
-};
+} satisfies Readonly<Record<Finding["severity"], number>>;
 
 export const finalizeReview = (
   report: FinalReview,

@@ -1,4 +1,4 @@
-import { Context, Deferred, Effect, Layer, Schema } from "effect";
+import { Context, Deferred, Effect, Layer, Runtime, Schedule, Schema } from "effect";
 import { createExtensionRuntime, createAgentSession, defineTool, ModelRuntime, SessionManager, SettingsManager, type ResourceLoader } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
@@ -6,6 +6,7 @@ import { AgentExecutionError, ReviewValidationError } from "../../../packages/co
 import { Finding, FinalReview, ReviewerResult, type ReviewManifest } from "../../../packages/contracts/src/review.js";
 import type { ReviewConfiguration, ReviewerId } from "../../../packages/contracts/src/config.js";
 import { reviewerPrompts, orchestratorPrompt } from "../../../packages/reviewer-prompts/src/prompts.js";
+import { redactSecrets } from "../../../packages/contracts/src/redaction.js";
 import { RepositoryService } from "./repository.js";
 
 export interface PiReviewServiceApi {
@@ -13,6 +14,20 @@ export interface PiReviewServiceApi {
 }
 
 export class PiReviewService extends Context.Tag("action/PiReviewService")<PiReviewService, PiReviewServiceApi>() {}
+
+const reviewerLabels = {
+  orchestrator: "Orchestrator",
+  correctness: "Correctness Agent",
+  security: "Security Agent",
+  "code-quality": "Code Quality Agent",
+} satisfies Record<ReviewerId | "orchestrator", string>;
+
+const logProgress = (manifest: ReviewManifest, reviewer: ReviewerId | "orchestrator", message: string) =>
+  Effect.logInfo(`[${reviewerLabels[reviewer]}]: ${message}`).pipe(
+    Effect.annotateLogs({ run_id: manifest.runId, repository: `${manifest.owner}/${manifest.repo}`, pr_number: manifest.prNumber, reviewer }),
+  );
+
+const logValue = (value: string) => JSON.stringify(redactSecrets(value).slice(0, 300));
 
 const SeverityTool = Type.Union([
   Type.Literal("critical"),
@@ -135,6 +150,12 @@ const runSpecialist = (
   thinking: ReviewConfiguration["thinking"],
 ) =>
   Effect.gen(function* () {
+    const runPromise = Runtime.runPromise(yield* Effect.runtime<never>());
+    yield* logProgress(manifest, reviewer, "Starting review.");
+    yield* logProgress(manifest, reviewer, "Still reviewing.").pipe(
+      Effect.schedule(Schedule.spaced("30 seconds")),
+      Effect.forkScoped,
+    );
     const submitted = yield* Deferred.make<ReviewerResult>();
     const repositoryTools = yield* makeRepositoryTools(manifest);
     const submit = defineTool({
@@ -163,7 +184,13 @@ const runSpecialist = (
           return { content: [{ type: "text", text: `${decoded.left.message} Correct the findings and call submit_findings again.` }], details: {}, isError: true };
         }
         const result = decoded.right;
-        const accepted = await Effect.runPromise(Deferred.succeed(submitted, result));
+        const accepted = await runPromise(
+          Deferred.succeed(submitted, result).pipe(
+            Effect.tap((accepted) => accepted
+              ? Effect.forEach(result.findings, (finding) => logProgress(manifest, reviewer, `Found ${logValue(finding.title)} in ${logValue(finding.path)}:${finding.startLine} [${finding.severity}].`), { discard: true })
+              : Effect.void),
+          ),
+        );
         return {
           content: [{ type: "text", text: accepted ? `Recorded ${result.findings.length} findings.` : "Findings were already submitted." }],
           details: {},
@@ -202,18 +229,24 @@ const runSpecialist = (
       return yield* Effect.fail(new AgentExecutionError({ agent: reviewer, message: "Specialist finished without calling submit_findings" }));
     }
     return yield* Deferred.await(submitted);
-  }).pipe(Effect.scoped, Effect.timeout("8 minutes"), Effect.mapError((cause) => cause instanceof AgentExecutionError ? cause : new AgentExecutionError({ agent: reviewer, message: "Specialist timed out", cause })));
+  }).pipe(
+    Effect.scoped,
+    Effect.timeout("8 minutes"),
+    Effect.mapError((cause) => cause instanceof AgentExecutionError ? cause : new AgentExecutionError({ agent: reviewer, message: "Specialist timed out", cause })),
+    Effect.tap((result) => logProgress(manifest, reviewer, `Done. Submitted ${result.findings.length} findings.`)),
+    Effect.tapErrorCause(() => logProgress(manifest, reviewer, "Failed or interrupted. Review did not complete.")),
+  );
 
-const providerEnvironmentNames: Readonly<Record<string, string>> = {
-  "cloudflare-ai-gateway": "CLOUDFLARE_API_KEY",
-  "cloudflare-workers-ai": "CLOUDFLARE_API_KEY",
-  anthropic: "ANTHROPIC_API_KEY",
-  openai: "OPENAI_API_KEY",
-  google: "GEMINI_API_KEY",
-  mistral: "MISTRAL_API_KEY",
-  groq: "GROQ_API_KEY",
-  openrouter: "OPENROUTER_API_KEY",
-};
+const providerEnvironmentNames = new Map<string, string>([
+  ["cloudflare-ai-gateway", "CLOUDFLARE_API_KEY"],
+  ["cloudflare-workers-ai", "CLOUDFLARE_API_KEY"],
+  ["anthropic", "ANTHROPIC_API_KEY"],
+  ["openai", "OPENAI_API_KEY"],
+  ["google", "GEMINI_API_KEY"],
+  ["mistral", "MISTRAL_API_KEY"],
+  ["groq", "GROQ_API_KEY"],
+  ["openrouter", "OPENROUTER_API_KEY"],
+]);
 
 const reviewerTask = (manifest: ReviewManifest, focus: string) => `Review ${manifest.owner}/${manifest.repo} pull request #${manifest.prNumber} at ${manifest.headSha}.
 
@@ -255,7 +288,7 @@ export const PiReviewLive = Layer.effect(
             }
           }
         }
-        const credentialName = providerEnvironmentNames[provider];
+        const credentialName = providerEnvironmentNames.get(provider);
         const credential = credentialName ? process.env[credentialName] : undefined;
         if (credentialName && !credential) {
           return yield* Effect.fail(new ReviewValidationError({ message: `${credentialName} must be set for the ${provider} provider` }));
@@ -272,6 +305,12 @@ export const PiReviewLive = Layer.effect(
           return yield* Effect.fail(new AgentExecutionError({ agent: "orchestrator", message: `Pi does not know model ${configuration.model}` }));
         }
 
+        const runPromise = Runtime.runPromise(yield* Effect.runtime<never>());
+        yield* logProgress(manifest, "orchestrator", "Starting review.");
+        yield* logProgress(manifest, "orchestrator", "Review still in progress.").pipe(
+          Effect.schedule(Schedule.spaced("60 seconds")),
+          Effect.forkScoped,
+        );
         const required = (["correctness", "security", "code-quality"] as const).filter((id) => configuration.reviewers[id].enabled);
         const specialistResults = yield* Deferred.make<ReadonlyArray<ReviewerResult>>();
         const finalReport = yield* Deferred.make<FinalReview>();
@@ -288,15 +327,18 @@ export const PiReviewLive = Layer.effect(
             const valid = unique.size === params.tasks.length && required.every((id) => unique.has(id)) && params.tasks.every((item) => required.includes(item.reviewer));
             if (!valid) return { content: [{ type: "text", text: `Tasks must contain each required reviewer exactly once: ${required.join(", ")}` }], details: {}, isError: true };
             if (await Effect.runPromise(Deferred.isDone(specialistResults))) return { content: [{ type: "text", text: "Specialists were already run." }], details: {}, isError: true };
-            const results = await Effect.runPromise(
+            await runPromise(logProgress(manifest, "orchestrator", `Launching subagents: ${params.tasks.map((item) => item.reviewer).join(", ")}. Concurrency: ${configuration.maxConcurrency}.`));
+            const results = await runPromise(
               Effect.forEach(
                 params.tasks,
                 (item) => runSpecialist(item.reviewer, reviewerTask(manifest, item.focus), manifest, modelRuntime, model, configuration.thinking),
                 { concurrency: configuration.maxConcurrency },
               ).pipe(Effect.provideService(RepositoryService, repository)),
-              { signal },
+              signal ? { signal } : undefined,
             );
-            await Effect.runPromise(Deferred.succeed(specialistResults, results));
+            await runPromise(Deferred.succeed(specialistResults, results).pipe(
+              Effect.zipRight(logProgress(manifest, "orchestrator", "Distilling subagent findings.")),
+            ));
             return { content: [{ type: "text", text: JSON.stringify(results) }], details: {} };
           },
         });
@@ -354,7 +396,13 @@ export const PiReviewLive = Layer.effect(
           return yield* Effect.fail(new AgentExecutionError({ agent: "orchestrator", message: "Orchestrator finished without calling complete_review" }));
         }
         return yield* Deferred.await(finalReport);
-      }).pipe(Effect.scoped, Effect.timeout("25 minutes"), Effect.mapError((cause) => cause instanceof AgentExecutionError || cause instanceof ReviewValidationError ? cause : new AgentExecutionError({ agent: "orchestrator", message: "Review timed out", cause })));
+      }).pipe(
+        Effect.scoped,
+        Effect.timeout("25 minutes"),
+        Effect.mapError((cause) => cause instanceof AgentExecutionError || cause instanceof ReviewValidationError ? cause : new AgentExecutionError({ agent: "orchestrator", message: "Review timed out", cause })),
+        Effect.tap((report) => logProgress(manifest, "orchestrator", `Done. Retained ${report.findings.length} findings. Verdict: ${report.verdict}.`)),
+        Effect.tapErrorCause(() => logProgress(manifest, "orchestrator", "Failed or interrupted. Review did not complete.")),
+      );
 
     return { review } satisfies PiReviewServiceApi;
   }),

@@ -5,3 +5,4 @@ lib/
 .wrangler/
 coverage/
 dist/worker/
+*.pem

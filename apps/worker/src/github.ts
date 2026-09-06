@@ -69,6 +69,7 @@ interface GitHubEnvironment {
 export interface GitHubServiceApi {
   readonly dispatch: (message: DispatchMessage) => Effect.Effect<number | null, GitHubApiError | BoundaryParseError>;
   readonly loadReview: (run: StoredRun) => Effect.Effect<{ readonly manifest: ReviewManifest; readonly configuration: ReviewConfig }, GitHubApiError | BoundaryParseError>;
+  readonly reactToReviewStart: (run: StoredRun) => Effect.Effect<void, GitHubApiError | BoundaryParseError>;
   readonly publish: (run: StoredRun, report: FinalReview) => Effect.Effect<void, GitHubApiError | BoundaryParseError | ReviewValidationError>;
   readonly publishFailure: (run: StoredRun, message: string) => Effect.Effect<void, GitHubApiError>;
 }
@@ -97,6 +98,7 @@ const request = (environment: GitHubEnvironment, token: string, operation: strin
         headers: {
           accept: "application/vnd.github+json",
           authorization: `Bearer ${token}`,
+          "user-agent": "code-reviewer-worker",
           "x-github-api-version": "2026-03-10",
           ...init.headers,
         },
@@ -155,7 +157,7 @@ const loadFiles = (environment: GitHubEnvironment, token: string, run: StoredRun
       if (batch.length < 100) break;
     }
     return files.map((file): ChangedFile => {
-      const changed: { path: string; status: ChangedFile["status"]; additions: number; deletions: number; previousPath?: string; patch?: string } = { path: file.filename, status: file.status, additions: file.additions, deletions: file.deletions };
+      const changed: ChangedFile = { path: file.filename, status: file.status, additions: file.additions, deletions: file.deletions };
       if (file.previous_filename !== undefined) Object.assign(changed, { previousPath: file.previous_filename });
       if (file.patch !== undefined) Object.assign(changed, { patch: file.patch });
       return changed;
@@ -270,6 +272,16 @@ export const GitHubServiceLive = (environment: GitHubEnvironment): Layer.Layer<G
           },
           configuration,
         };
+      }),
+    reactToReviewStart: (run) =>
+      Effect.gen(function* () {
+        const token = yield* installationToken(environment, run.installation_id, run.repository_id, true);
+        const response = yield* request(environment, token, "add review started reaction", `/repos/${encodeURIComponent(run.owner)}/${encodeURIComponent(run.repo)}/issues/${run.pr_number}/reactions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ content: "eyes" }),
+        });
+        yield* decodeResponse("add review started reaction", Schema.Struct({ id: Schema.Int.pipe(Schema.positive()), content: Schema.Literal("eyes") }), response);
       }),
     publish: (run, report) =>
       Effect.gen(function* () {

@@ -1,0 +1,20 @@
+version: 1
+model: cloudflare-ai-gateway/workers-ai/@cf/deepseek-ai/deepseek-v4-flash-0731
+thinking: high
+reviewers:
+  correctness:
+    enabled: true
+  security:
+    enabled: true
+  code-quality:
+    enabled: true
+max_concurrency: 3
+fail_on: high
+ignore:
+  - "**/*.lock"
+  - "dist/**"
+  - "**/*.min.js"
+max_files: 200
+max_file_bytes: 200000
+max_findings: 50
+max_findings_per_file: 10
