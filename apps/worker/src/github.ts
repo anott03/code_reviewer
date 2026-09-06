@@ -156,7 +156,7 @@ const loadFiles = (environment: GitHubEnvironment, token: string, run: StoredRun
       if (batch.length < 100) break;
     }
     return files.map((file): ChangedFile => {
-      const changed: { path: string; status: ChangedFile["status"]; additions: number; deletions: number; previousPath?: string; patch?: string } = { path: file.filename, status: file.status, additions: file.additions, deletions: file.deletions };
+      const changed: ChangedFile = { path: file.filename, status: file.status, additions: file.additions, deletions: file.deletions };
       if (file.previous_filename !== undefined) Object.assign(changed, { previousPath: file.previous_filename });
       if (file.patch !== undefined) Object.assign(changed, { patch: file.patch });
       return changed;

@@ -204,16 +204,16 @@ const runSpecialist = (
     return yield* Deferred.await(submitted);
   }).pipe(Effect.scoped, Effect.timeout("8 minutes"), Effect.mapError((cause) => cause instanceof AgentExecutionError ? cause : new AgentExecutionError({ agent: reviewer, message: "Specialist timed out", cause })));
 
-const providerEnvironmentNames: Readonly<Record<string, string>> = {
-  "cloudflare-ai-gateway": "CLOUDFLARE_API_KEY",
-  "cloudflare-workers-ai": "CLOUDFLARE_API_KEY",
-  anthropic: "ANTHROPIC_API_KEY",
-  openai: "OPENAI_API_KEY",
-  google: "GEMINI_API_KEY",
-  mistral: "MISTRAL_API_KEY",
-  groq: "GROQ_API_KEY",
-  openrouter: "OPENROUTER_API_KEY",
-};
+const providerEnvironmentNames = new Map<string, string>([
+  ["cloudflare-ai-gateway", "CLOUDFLARE_API_KEY"],
+  ["cloudflare-workers-ai", "CLOUDFLARE_API_KEY"],
+  ["anthropic", "ANTHROPIC_API_KEY"],
+  ["openai", "OPENAI_API_KEY"],
+  ["google", "GEMINI_API_KEY"],
+  ["mistral", "MISTRAL_API_KEY"],
+  ["groq", "GROQ_API_KEY"],
+  ["openrouter", "OPENROUTER_API_KEY"],
+]);
 
 const reviewerTask = (manifest: ReviewManifest, focus: string) => `Review ${manifest.owner}/${manifest.repo} pull request #${manifest.prNumber} at ${manifest.headSha}.
 
@@ -255,7 +255,7 @@ export const PiReviewLive = Layer.effect(
             }
           }
         }
-        const credentialName = providerEnvironmentNames[provider];
+        const credentialName = providerEnvironmentNames.get(provider);
         const credential = credentialName ? process.env[credentialName] : undefined;
         if (credentialName && !credential) {
           return yield* Effect.fail(new ReviewValidationError({ message: `${credentialName} must be set for the ${provider} provider` }));
