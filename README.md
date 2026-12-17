@@ -102,6 +102,8 @@ permissions:
 
 The Worker dispatches this workflow for opened, synchronized, reopened, and ready-for-review pull requests. Draft pull requests are ignored.
 
+This repository’s own workflow runs reviews automatically only for owner-authored PRs from branches in this repository. All other PRs wait for a maintainer to select **Review deployments** on the Actions run and approve `ai-review-external` before the model token is used. Keep required reviewers configured and administrator bypass disabled on that environment; GitHub's normal fork-workflow approval does not cover this app-dispatched workflow.
+
 When the action starts a review and the Worker validates its request and loads the review context, the bot adds an eyes reaction to the pull request description. The reaction remains after the review ends. Repeated starts reuse the bot's existing reaction. If adding the reaction fails, the Worker logs a warning and continues the review.
 
 ## GitHub App permissions

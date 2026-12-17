@@ -16,18 +16,50 @@ on:
         required: true
         type: string
 
-permissions:
-  id-token: write
-  contents: read
-  pull-requests: read
+permissions: {}
 
 concurrency:
   group: ai-reviewer-${{ inputs.pr_number }}
   cancel-in-progress: true
 
 jobs:
-  review:
+  classify-pr:
     runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      trusted: ${{ steps.classify.outputs.trusted }}
+    steps:
+      - name: Check pull request author and source
+        id: classify
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          EXPECTED_HEAD: ${{ inputs.head_sha }}
+          REPO_ID: ${{ github.repository_id }}
+          OWNER_ID: ${{ github.repository_owner_id }}
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          trusted=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" | jq -er \
+            --arg head "$EXPECTED_HEAD" --argjson repo "$REPO_ID" --argjson owner "$OWNER_ID" '
+              if .state != "open" or .draft or .head.sha != $head then
+                error("Pull request is closed, a draft, or no longer at the requested head")
+              else
+                (.head.repo.id == $repo and .user.id == $owner) | tostring
+              end')
+          printf 'trusted=%s\n' "$trusted" >> "$GITHUB_OUTPUT"
+
+  review:
+    needs: classify-pr
+    runs-on: ubuntu-latest
+    # Configure required reviewers on ai-review-external before enabling this workflow.
+    environment: ${{ needs.classify-pr.outputs.trusted == 'true' && 'ai-review-trusted' || 'ai-review-external' }}
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
         with:
