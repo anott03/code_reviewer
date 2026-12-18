@@ -57,7 +57,7 @@ Add `.ai-reviewer.yml` to the repository's default branch. See [`.ai-reviewer-ex
 
 ```yaml
 version: 1
-model: cloudflare-ai-gateway/workers-ai/@cf/deepseek-ai/deepseek-v4-flash-1214
+model: cloudflare-ai-gateway/workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1214
 thinking: high
 reviewers:
   correctness:
@@ -83,7 +83,7 @@ If the file does not exist, the Worker uses the defaults above.
 
 Install the GitHub App, add the model-provider secrets, and copy [the example workflow](./.github-example.yml/workflows/ai-reviewer.yml) to `.github/workflows/ai-reviewer.yml`.
 
-The default model runs on Cloudflare Workers AI through an AI Gateway. The model identifier is `cloudflare-ai-gateway/workers-ai/@cf/...`; any model from the Workers AI catalog works. Three secrets are required:
+The default model runs on Cloudflare Workers AI through an AI Gateway. The model identifier is `cloudflare-ai-gateway/workers-ai/@cf/...`; the model must be supported by the bundled Pi catalog or the action's explicit model definitions. Three secrets are required:
 
 - `CLOUDFLARE_API_TOKEN`, a Cloudflare API token with Workers AI access
 - `CLOUDFLARE_ACCOUNT_ID`

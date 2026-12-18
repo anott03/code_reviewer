@@ -66,7 +66,7 @@ jobs:
           ref: refs/pull/${{ inputs.pr_number }}/head
           fetch-depth: 1
           persist-credentials: false
-      - uses: anott03/code_reviewer@v2-beta
+      - uses: anott03/code_reviewer@v2-beta.1
         with:
           control-plane-url: https://code-reviewer.amitavnott.workers.dev
           review-run-id: ${{ inputs.review_run_id }}

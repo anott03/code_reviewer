@@ -1,6 +1,7 @@
 import { Context, Deferred, Effect, Layer, Runtime, Schedule, Schema } from "effect";
 import { createExtensionRuntime, createAgentSession, defineTool, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type ResourceLoader } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { registerReviewModels } from "./models.js";
 import { Type } from "typebox";
 import { AgentExecutionError, ReviewValidationError } from "../../../packages/contracts/src/errors.js";
 import { Finding, FinalReview, ReviewerResult, type ReviewManifest } from "../../../packages/contracts/src/review.js";
@@ -279,7 +280,11 @@ export const PiReviewLive = Layer.effect(
     const repository = yield* RepositoryService;
     void repository;
     const modelRuntime = yield* Effect.tryPromise({
-      try: () => ModelRuntime.create({ refreshOnCreate: false, allowModelNetwork: false }),
+      try: async () => {
+        const runtime = await ModelRuntime.create({ refreshOnCreate: false, allowModelNetwork: false, modelsPath: null });
+        registerReviewModels(runtime);
+        return runtime;
+      },
       catch: (cause) => new AgentExecutionError({ agent: "orchestrator", message: "Unable to initialize Pi model runtime", cause }),
     });
 

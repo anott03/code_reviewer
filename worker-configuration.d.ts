@@ -9,6 +9,9 @@ interface __BaseEnv_Env {
 	REVIEW_WORKFLOW_FILE: "ai-reviewer.yml";
 	REVIEW_CONFIG_FILE: ".ai-reviewer.yml";
 	REVIEWER_VERSION: "dev";
+	GITHUB_APP_ID: string;
+	GITHUB_APP_PRIVATE_KEY: string;
+	GITHUB_WEBHOOK_SECRET: string;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {
@@ -21,7 +24,7 @@ type StringifyValues<EnvType extends Record<string, unknown>> = {
 	[Binding in keyof EnvType]: EnvType[Binding] extends string ? EnvType[Binding] : string;
 };
 declare namespace NodeJS {
-	interface ProcessEnv extends StringifyValues<Pick<Cloudflare.Env, "GITHUB_API_URL" | "GITHUB_OIDC_AUDIENCE" | "REVIEW_WORKFLOW_FILE" | "REVIEW_CONFIG_FILE" | "REVIEWER_VERSION">> {}
+	interface ProcessEnv extends StringifyValues<Pick<Cloudflare.Env, "GITHUB_API_URL" | "GITHUB_OIDC_AUDIENCE" | "REVIEW_WORKFLOW_FILE" | "REVIEW_CONFIG_FILE" | "REVIEWER_VERSION" | "GITHUB_APP_ID" | "GITHUB_APP_PRIVATE_KEY" | "GITHUB_WEBHOOK_SECRET">> {}
 }
 declare module "*.txt" {
 	const value: string;

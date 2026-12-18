@@ -29,7 +29,7 @@ export type ReviewConfiguration = typeof ReviewConfiguration.Type;
 
 export const defaultReviewConfiguration: ReviewConfiguration = {
   version: 1,
-  model: "cloudflare-ai-gateway/workers-ai/@cf/deepseek-ai/deepseek-v4-flash-1214",
+  model: "cloudflare-ai-gateway/workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1214",
   thinking: "high",
   reviewers: {
     correctness: { enabled: true },
