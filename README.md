@@ -57,7 +57,7 @@ Add `.ai-reviewer.yml` to the repository's default branch. See [`.ai-reviewer-ex
 
 ```yaml
 version: 1
-model: cloudflare-ai-gateway/workers-ai/@cf/deepseek-ai/deepseek-v4-flash-0731
+model: cloudflare-ai-gateway/workers-ai/@cf/deepseek-ai/deepseek-v4-flash-1214
 thinking: high
 reviewers:
   correctness:
